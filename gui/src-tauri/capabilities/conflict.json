@@ -5,6 +5,7 @@
   "windows": ["conflict"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-title-bar-style",
     "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-set-focus",

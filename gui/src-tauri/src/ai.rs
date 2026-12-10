@@ -6,7 +6,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde_json::json;
 
-use crate::{credentials::CredentialStore, AppSettings};
+use crate::{credentials::SessionApiKey, AppSettings};
 
 /// 提交信息语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,15 +272,15 @@ impl AiConfig {
         }
     }
 
-    pub(crate) fn from_credentials(
+    pub(crate) fn from_session(
         settings: &AppSettings,
-        credentials: &dyn CredentialStore,
+        key: &SessionApiKey,
     ) -> Result<Self, String> {
         if !settings.ai_enabled {
             return Err("未启用 AI 提交助手,请先在设置中启用".into());
         }
-        let api_key = credentials
-            .get_ai_api_key()?
+        let api_key = key
+            .get()
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(|| "未配置 AI 提交助手,请在设置中填写 API Key".to_string())?;
         Ok(Self::from_settings(settings, api_key))
@@ -383,7 +383,7 @@ mod tests {
     use super::{build_map_prompt, build_reduce_prompt, sanitize_notes};
     use super::{build_prompt, AiConfig, Language, MIN_MAX_DIFF_CHARS};
     use super::{generate_map_reduce, RequestFn};
-    use crate::credentials::tests::MemoryCredentialStore;
+    use crate::credentials::SessionApiKey;
     use futures_util::future::BoxFuture;
     use serde_json::json;
     use std::sync::{
@@ -506,7 +506,6 @@ mod tests {
         assert_eq!(s.ai_model, "gpt-4o-mini");
         assert_eq!(s.ai_language, "zh");
         assert_eq!(s.ai_max_diff_chars, 30000);
-        assert_eq!(s.legacy_ai_api_key, None);
         assert!(!s.ai_generate_body);
     }
 
@@ -527,37 +526,26 @@ mod tests {
     }
 
     #[test]
-    fn config_reads_api_key_from_credentials() {
-        let store = MemoryCredentialStore::with_value("secret-key");
+    fn config_reads_api_key_from_session() {
+        let store = SessionApiKey::default();
+        store.replace(Some("secret-key".into()));
         let settings = crate::AppSettings {
             ai_enabled: true,
             ..Default::default()
         };
-        let cfg = AiConfig::from_credentials(&settings, &store).unwrap();
+        let cfg = AiConfig::from_session(&settings, &store).unwrap();
         assert_eq!(cfg.api_key, "secret-key");
     }
 
     #[test]
     fn config_rejects_missing_api_key() {
-        let store = MemoryCredentialStore::default();
+        let store = SessionApiKey::default();
         let settings = crate::AppSettings {
             ai_enabled: true,
             ..Default::default()
         };
-        let error = AiConfig::from_credentials(&settings, &store).unwrap_err();
+        let error = AiConfig::from_session(&settings, &store).unwrap_err();
         assert!(error.contains("未配置"));
-    }
-
-    #[test]
-    fn config_surfaces_credential_read_failure() {
-        let store = MemoryCredentialStore::default();
-        store.fail_get("keychain locked");
-        let settings = crate::AppSettings {
-            ai_enabled: true,
-            ..Default::default()
-        };
-        let error = AiConfig::from_credentials(&settings, &store).unwrap_err();
-        assert_eq!(error, "keychain locked");
     }
 
     #[test]

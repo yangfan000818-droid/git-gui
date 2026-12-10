@@ -16,10 +16,10 @@
     animations_enabled: boolean;
     scanline_enabled: boolean;
     glow_intensity: string;
+    background_transparency: number;
     ai_enabled: boolean;
     ai_base_url: string;
     ai_configured: boolean;
-    ai_credential_error?: string | null;
     ai_model: string;
     ai_language: string;
     ai_max_diff_chars: number;
@@ -47,6 +47,7 @@
   let animationsEnabled = $state(true);
   let scanlineEnabled = $state(true);
   let glowIntensity = $state("medium");
+  let backgroundTransparency = $state(30);
 
   // ── AI 提交助手 ──
   let aiEnabled = $state(false);
@@ -88,12 +89,6 @@
       name: "Neon Dark",
       kind: "暗色",
       preview: ["#0D1117", "#56D364", "#58A6FF", "#BC8CFF"],
-    },
-    {
-      id: "transparent",
-      name: "透明深色",
-      kind: "透明",
-      preview: ["#111820", "#BCC7D2", "#58A6FF", "#BC8CFF"],
     },
     {
       id: "light",
@@ -161,6 +156,12 @@
       kind: "暗色",
       preview: ["#282828", "#B8BB26", "#FABD2F", "#FE8019"],
     },
+    {
+      id: "transparent",
+      name: "透明深色",
+      kind: "透明",
+      preview: ["#111820", "#BCC7D2", "#58A6FF", "#BC8CFF"],
+    },
   ];
 
   onMount(async () => {
@@ -176,12 +177,10 @@
       animationsEnabled = s.animations_enabled ?? true;
       scanlineEnabled = s.scanline_enabled ?? true;
       glowIntensity = s.glow_intensity || "medium";
+      backgroundTransparency = s.background_transparency ?? 30;
       aiEnabled = s.ai_enabled ?? false;
       aiBaseUrl = s.ai_base_url || "https://api.openai.com/v1";
       aiKeyConfigured = s.ai_configured ?? false;
-      if (s.ai_credential_error) {
-        error = `读取 AI 凭据状态失败:${s.ai_credential_error}`;
-      }
       aiModel = s.ai_model || "gpt-4o-mini";
       aiLanguage = s.ai_language || "zh";
       aiMaxDiffChars = s.ai_max_diff_chars ?? 30000;
@@ -213,6 +212,7 @@
         animations_enabled: animationsEnabled,
         scanline_enabled: scanlineEnabled,
         glow_intensity: glowIntensity,
+        background_transparency: backgroundTransparency,
         ai_enabled: aiEnabled,
         ai_base_url: aiBaseUrl,
         ai_configured: nextKeyConfigured,
@@ -330,6 +330,29 @@
             {/each}
           </div>
         </fieldset>
+
+        {#if theme === "transparent"}
+          <!-- ─── 外观：透明主题背景透明度 ─── -->
+          <fieldset class="st-group">
+            <legend>🪟 背景透明度</legend>
+            <p class="st-hint">
+              仅对「透明深色」生效：0 为不透明，100
+              为主背景完全透明；面板会保留淡色底，文字和按钮保持可读。
+            </p>
+            <div class="opacity-row">
+              <input
+                class="opacity-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                bind:value={backgroundTransparency}
+                aria-label="背景透明度"
+              />
+              <span class="opacity-value">{backgroundTransparency}%</span>
+            </div>
+          </fieldset>
+        {/if}
 
         <!-- ─── 外观：布局密度 ─── -->
         <fieldset class="st-group">
@@ -491,7 +514,7 @@
             根据「暂存的改动」自动生成 Conventional Commits
             风格的提交信息草稿;生成后可再编辑。仅支持 OpenAI 兼容协议(智谱 /
             DeepSeek / Kimi / 通义 / OpenAI 等均可填)。Key
-            保存在操作系统凭据存储中。
+            只在本次运行中有效，退出后需要重新填写。
           </p>
 
           <label class="st-check">
@@ -535,21 +558,21 @@
                 bind:value={aiApiKey}
                 oninput={() => (deleteAiKey = false)}
                 placeholder={aiKeyConfigured && !deleteAiKey
-                  ? "已安全保存；留空保持不变"
+                  ? "本次已填写；留空保持不变"
                   : "sk-..."}
               />
               {#if aiKeyConfigured && !deleteAiKey}
-                <em class="ai-key-status">已保存到系统凭据存储</em>
+                <em class="ai-key-status">本次运行已配置</em>
                 <button
                   class="st-cancel ai-key-delete"
                   type="button"
                   onclick={() => {
                     aiApiKey = "";
                     deleteAiKey = true;
-                  }}>删除已保存 Key</button
+                  }}>清除本次 Key</button
                 >
               {:else if deleteAiKey}
-                <em class="ai-key-status">保存设置后将删除系统凭据</em>
+                <em class="ai-key-status">保存设置后将清除本次 Key</em>
               {/if}
             </span>
           </label>
@@ -860,6 +883,25 @@
     color: var(--text-secondary);
     text-align: center;
     font-weight: 500;
+  }
+
+  /* ── 背景透明度滑块 ── */
+  .opacity-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .opacity-slider {
+    flex: 1;
+    accent-color: var(--accent-cyan);
+    cursor: pointer;
+  }
+  .opacity-value {
+    min-width: 42px;
+    color: var(--text-primary);
+    font-size: var(--fs-sm, 12px);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
   }
 
   /* ── 分段按钮 ── */

@@ -5,6 +5,7 @@ export interface AppearanceSettings {
   animations_enabled: boolean;
   scanline_enabled: boolean;
   glow_intensity: string;
+  background_transparency: number;
 }
 
 export type FileState =
