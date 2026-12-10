@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { applyTitleBar } from "$lib/titleBar";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
@@ -76,6 +77,12 @@
     );
     body.setAttribute("data-scanline", s.scanline_enabled ? "true" : "false");
     body.setAttribute("data-glow", s.glow_intensity || "medium");
+    const transparency = Math.min(
+      100,
+      Math.max(0, s.background_transparency ?? 30),
+    );
+    body.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
+    applyTitleBar(s.theme, transparency);
   }
 
   // 启动时加载外观设置
@@ -98,17 +105,13 @@
       const s = await invoke<{
         ai_enabled: boolean;
         ai_configured: boolean;
-        ai_credential_error?: string | null;
       }>("get_settings");
       aiEnabled = !!s.ai_enabled;
       aiConfigured = aiEnabled && s.ai_configured;
-      if (s.ai_credential_error) {
-        error = `读取 AI 凭据状态失败:${s.ai_credential_error}`;
-      }
     } catch (e) {
       aiEnabled = false;
       aiConfigured = false;
-      error = `读取 AI 凭据状态失败:${String(e)}`;
+      error = `读取 AI 设置失败:${String(e)}`;
     }
   });
 

@@ -3,6 +3,7 @@
   // emit conflict-done 通知主窗刷新并自关。可自由调整大小 / 全屏。
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { applyTitleBar } from "$lib/titleBar";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { ask } from "@tauri-apps/plugin-dialog";
   import { onMount, onDestroy } from "svelte";
@@ -40,11 +41,18 @@
         theme: string;
         density: string;
         font_size: string;
+        background_transparency: number;
       }>("get_settings");
       const b = document.body;
       b.setAttribute("data-theme", s.theme || "neon-dark");
       b.setAttribute("data-density", s.density || "comfortable");
       b.setAttribute("data-font-size", s.font_size || "medium");
+      const transparency = Math.min(
+        100,
+        Math.max(0, s.background_transparency ?? 30),
+      );
+      b.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
+      applyTitleBar(s.theme, transparency);
     } catch {
       document.body.setAttribute("data-theme", "neon-dark");
     }
