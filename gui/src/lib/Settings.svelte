@@ -90,6 +90,12 @@
       preview: ["#0D1117", "#56D364", "#58A6FF", "#BC8CFF"],
     },
     {
+      id: "transparent",
+      name: "透明深色",
+      kind: "透明",
+      preview: ["#111820", "#BCC7D2", "#58A6FF", "#BC8CFF"],
+    },
+    {
       id: "light",
       name: "Light",
       kind: "亮色",

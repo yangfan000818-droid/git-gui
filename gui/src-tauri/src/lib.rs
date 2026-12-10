@@ -1279,6 +1279,7 @@ async fn open_conflict_window(
     };
     WebviewWindowBuilder::new(&app, "conflict", WebviewUrl::App(route.into()))
         .title("解决冲突")
+        .transparent(true)
         .inner_size(1280.0, 820.0)
         .min_inner_size(900.0, 560.0)
         .resizable(true)

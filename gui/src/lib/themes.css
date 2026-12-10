@@ -1,12 +1,13 @@
 /* ═══════════════════════════════════════════════════════════════════
-   Theme System — 12 preset color schemes
+   Theme System — preset color schemes
    Applied via [data-theme="..."] on <html> or <body>
    ═══════════════════════════════════════════════════════════════════ */
 
 /* ─────────────────────────────────────────────
    1. Neon Dark (default) — cyberpunk-tinged dev dark
    ───────────────────────────────────────────── */
-[data-theme="neon-dark"] {
+[data-theme="neon-dark"],
+[data-theme="transparent"] {
   --bg-void: #0d1117;
   --bg-base: #111820;
   --bg-surface: #161b24;
@@ -54,6 +55,19 @@
   --scanline-color: rgba(0, 0, 0, 0.015);
 
   color-scheme: dark;
+}
+
+/* Tint the window once; nested panels add depth without fading their text. */
+body[data-theme="transparent"] {
+  background: rgba(13, 17, 23, 0.70);
+  --bg-void: rgba(13, 17, 23, 0.10);
+  --bg-base: rgba(17, 24, 32, 0.18);
+  --bg-surface: rgba(22, 27, 36, 0.35);
+  --bg-elevated: rgba(28, 35, 51, 0.96);
+  --topbar-bg: rgba(17, 25, 40, 0.50);
+  --text-secondary: #bcc7d2;
+  --text-muted: #a6b2bf;
+  --scanline-color: transparent;
 }
 
 /* ─────────────────────────────────────────────
