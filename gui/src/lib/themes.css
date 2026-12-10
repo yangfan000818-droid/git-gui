@@ -62,12 +62,12 @@ body[data-theme="transparent"] {
   --window-bg-alpha: 0.7;
   background: rgba(13, 17, 23, var(--window-bg-alpha));
   --bg-void: rgba(13, 17, 23, calc(var(--window-bg-alpha) / 7));
-  --bg-base: rgba(17, 24, 32, max(0.12, calc(var(--window-bg-alpha) * 0.18 / 0.7)));
-  --bg-surface: rgba(22, 27, 36, max(0.2, calc(var(--window-bg-alpha) * 0.5)));
+  --bg-base: rgba(17, 24, 32, calc(var(--window-bg-alpha) * 0.18 / 0.7));
+  --bg-surface: rgba(22, 27, 36, calc(var(--window-bg-alpha) * 0.5));
   --bg-elevated: rgba(28, 35, 51, 0.96);
-  --bg-hover: rgba(33, 41, 59, max(0.24, var(--window-bg-alpha)));
-  --bg-active: rgba(41, 50, 72, max(0.3, var(--window-bg-alpha)));
-  --topbar-bg: rgba(17, 25, 40, max(0.2, calc(var(--window-bg-alpha) * 0.5 / 0.7)));
+  --bg-hover: rgba(33, 41, 59, var(--window-bg-alpha));
+  --bg-active: rgba(41, 50, 72, var(--window-bg-alpha));
+  --topbar-bg: rgba(17, 25, 40, calc(var(--window-bg-alpha) * 0.5 / 0.7));
   --text-secondary: #bcc7d2;
   --text-muted: #a6b2bf;
   --scanline-color: transparent;

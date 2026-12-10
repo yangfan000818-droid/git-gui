@@ -228,7 +228,7 @@
   }
 </script>
 
-<div class="conflict-window">
+<div class="conflict-window" data-tauri-drag-region>
   {#if error}
     <pre class="cw-error">{error}</pre>
   {/if}
@@ -270,12 +270,28 @@
   }
   .conflict-window {
     height: 100vh;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     background: var(--bg-base, #0d1117);
     color: var(--text-primary, #e6edf3);
     font-family:
       -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  /* 透明主题使用 overlay 标题栏：给红绿灯让出高度 */
+  :global(body[data-theme="transparent"]) .conflict-window {
+    padding-top: 28px;
+  }
+
+  /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
+  .conflict-window::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    border: 0.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    pointer-events: none;
+    z-index: 100000;
   }
   .cw-error {
     background: #3a1d1d;

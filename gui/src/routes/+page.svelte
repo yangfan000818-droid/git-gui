@@ -1596,7 +1596,7 @@
   <AskpassDialog />
 
   <!-- ── 顶栏 ── -->
-  <header class="topbar">
+  <header class="topbar" data-tauri-drag-region>
     <span class="logo">GitSail</span>
     <div class="path-bar">
       {#if status}
@@ -2592,6 +2592,17 @@
     height: 100vh;
   }
 
+  /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
+  main::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    border: 0.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    pointer-events: none;
+    z-index: 100000;
+  }
+
   /* ═══ Global focus ring ═══ */
   :global(*:focus-visible) {
     outline: 2px solid var(--accent-cyan);
@@ -2647,6 +2658,10 @@
     flex-shrink: 0;
     position: relative;
     z-index: 2;
+  }
+  /* 透明主题使用 overlay 标题栏：内容铺到窗口顶部，给红绿灯让出高度 */
+  :global(body[data-theme="transparent"]) .topbar {
+    padding-top: calc(var(--topbar-py, 8px) + 28px);
   }
   /* Subtle top-edge accent line */
   .topbar::before {
@@ -2933,7 +2948,7 @@
     background: rgba(188, 140, 255, 0.15);
     color: var(--accent-purple);
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
     border: 1px solid rgba(188, 140, 255, 0.2);
   }
@@ -2978,7 +2993,7 @@
   /* ═══ BADGES ═══ */
   .badge {
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
   }
   .ahead {
@@ -3253,7 +3268,7 @@
     margin-left: auto;
     background: transparent;
     border: 1px solid var(--border-default);
-    border-radius: 10px;
+    border-radius: 16px;
     font-size: 10px;
     padding: 1px 8px;
     font-weight: 600;
