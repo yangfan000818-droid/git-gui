@@ -1,5 +1,7 @@
 # GitSail ⛵️
 
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
+
 把 git 操作"降维"成**可见、可操作对象**的桌面 git 客户端 —— 对标 WebStorm / JetBrains 的 git 体验,主打**可见性**与**安全网**两条护城河。
 
 > 形态:**Tauri 2 + SvelteKit 桌面 GUI**,底层是**零依赖 Rust 核心库 `gitcore`**（spawn git CLI + plumbing 命令拿可解析输出）。
@@ -113,3 +115,7 @@ path = "../frontend"
 - [x] 跨平台 CI + Release(macOS aarch64 / Windows x64)
 - [x] Windows 平台实机验证
 - [ ] 安装包签名 / 公证(macOS notarization + Windows 证书)
+
+---
+
+本项目已加入并致谢 [LINUX DO](https://linux.do/) 开源社区。
