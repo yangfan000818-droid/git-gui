@@ -42,9 +42,7 @@
     ConflictState,
     FileDiff,
     FileEntry,
-    FileStatus,
     Hunk,
-    IntegrationKind,
     LogEntry,
     PrecommitReport,
     PrecommitWarning,
@@ -55,15 +53,20 @@
     PushOutcome,
   } from "$lib/gitTypes";
   import {
-    buildRepoView,
     COMMIT_PUSH_KEY,
     INTEGRATION_LABEL,
-    joinPath,
     pushMsg,
     repoLabel,
     sameDiff,
     SUB_STATE_LABEL,
   } from "$lib/repoView";
+  import {
+    isInitialized,
+    loadWorkspace,
+    updateTarget,
+    type Project,
+    type UpdateTarget,
+  } from "$lib/workspace";
   import "../lib/themes.css";
 
   function applyAppearance(s: AppearanceSettings) {
@@ -116,9 +119,22 @@
   });
 
   // ── 状态 ──
-  let path = $state(""); // 主仓库路径
-  let status = $state<RepoStatus | null>(null); // 主仓库状态（分支/ahead-behind/冲突/子仓库列表）
-  let repos = $state<RepoView[]>([]); // 主仓库 + 各子仓库
+  let project = $state<Project | null>(null);
+  let workspace = $derived(!!project?.roots.length);
+  // 单仓操作用明确选中的根目录。工作区父目录只用于展示、发现和最近打开。
+  let path = $state("");
+  let repos = $state<RepoView[]>([]);
+  let initializedRepos = $derived(repos.filter(isInitialized));
+  let activeRepo = $derived(
+    initializedRepos.find((repo) => repo.path === path),
+  );
+  let submodules = $derived(repos.filter((repo) => repo.parentPath));
+  let workspaceRoots = $derived(
+    workspace
+      ? initializedRepos.map((repo) => ({ name: repo.label, path: repo.path }))
+      : [],
+  );
+  let workspaceWarnings = $state<string[]>([]);
   let selectedRepoPath = $state<string | null>(null); // 当前选中文件所属仓库
   let selectedFilePath = $state<string | null>(null); // 选中文件路径(列表高亮 + 懒加载键)
   let selectedFile = $state<FileDiff | null>(null); // 懒加载的完整 diff
@@ -127,12 +143,11 @@
   let loading = $state(false);
   let error = $state("");
   let tab = $state<"changes" | "history">("changes");
+  let historyView: ReturnType<typeof HistoryView> | undefined = $state();
   let showProjectPicker = $state(false);
   let showUpdate = $state(false); // 更新弹层
   // 更新弹层入参:子仓列表 / 标题 / 是否仅子仓(跳过主仓库整合)。
-  let updateSubmodules = $state<
-    { name: string; path: string; status: string }[]
-  >([]);
+  let updateSubmodules = $state<UpdateTarget[]>([]);
   let updateTitle = $state("全部更新");
   let updateSubsOnly = $state(false);
   // 「更新后推送」:推送被拒(远端领先)时,按全局策略更新该仓并在成功后自动推送。
@@ -281,7 +296,6 @@
   }
   let branchDiff = $state<BranchDiff | null>(null); // 分支↔工作区差异弹层(Show Diff with Working Tree)
   let compareResult = $state<CompareResult | null>(null); // 分支↔当前提交对比弹层(Compare with Current)
-  let subCount = $derived(status?.submodules.length ?? 0); // 子仓库数(顶部「更新子仓库」据此启用)
 
   // 统一提交框(WebStorm 风格):一条提交信息应用于所有有暂存改动的仓库
   let commitMessage = $state("");
@@ -293,7 +307,10 @@
   let generatingRepo = $state<string | null>(null); // 当前正在生成的仓库(单/批量)
   let generatingIndex = $state(0); // 批量生成进度(1-based,用于"生成中 i/N"提示)
   let aiError = $state<Record<string, string>>({}); // per-repo 生成错误
-  let amendMode = $state(false); // amend 模式:仅修改主仓库上次提交
+  let amendMode = $state(false);
+  let amendLabel = $derived(
+    workspace ? "「" + (activeRepo?.label ?? "仓库不可用") + "」" : "主仓库",
+  );
   let commitResult = $state("");
   // 提交后自动推送(记住上次选择,存 localStorage)。
   let commitThenPush = $state(false);
@@ -456,11 +473,6 @@
     stagedRepos.map((r) => `${r.label} (${r.staged.length})`).join(" · "),
   );
 
-  // StashView 目标仓库列表（主仓 + 已初始化子仓，对标 WebStorm 的 Git Root 下拉）
-  let stashableRepos = $derived(
-    repos.filter((r) => r.subStatus !== "Uninitialized"),
-  );
-
   // ── 文件监视:后端 debounce 500ms 后 emit "repo-changed",前端再接一次 debounce 防抖 ──
   let repoChangedUnlisten: UnlistenFn | undefined = $state();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -472,7 +484,7 @@
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      if (status) refresh();
+      if (project && !loading && !showUpdate) void refresh();
     }, 300);
   }
 
@@ -490,7 +502,7 @@
       );
       // 独立冲突窗口解决/放弃后:更新流程中交给 UpdateView 续跑,否则刷新主界面。
       conflictDoneUnlisten = await listen("conflict-done", () => {
-        if (!showUpdate && status) refresh();
+        if (!showUpdate && project) void refresh();
       });
     };
     init();
@@ -502,69 +514,23 @@
     };
   });
 
-  // 重新读取主仓库 + 各子仓库状态,重建 repos(只拉文件状态,不拉 diff)。
-  // 主仓 status 与冲突态探测互不依赖 → 并行;子仓列表来自主仓 status 返回值,只能随后拉。
-  async function reload() {
-    const [s, cs] = await Promise.all([
-      invoke<RepoStatus>("repo_status", { path }),
-      // 探测主仓库冲突态(进行中整合 / 未合并文件),供 banner 与重入;失败按无冲突处理。
-      invoke<ConflictState>("repo_conflict_state", { path }).catch(() => null),
+  // 先取完整快照再切换,打开失败时原项目仍可用。
+  async function readProject(next: Project) {
+    const [result, conflictState] = await Promise.all([
+      loadWorkspace(next),
+      next.roots.length
+        ? null
+        : invoke<ConflictState>("repo_conflict_state", {
+            path: next.path,
+          }).catch(() => null),
     ]);
-    status = s;
-    conflictState = cs;
-    const main = buildRepoView(
-      path,
-      repoLabel(path),
-      true,
-      null,
-      null,
-      s.branch,
-      s.ahead,
-      s.behind,
-      s.files,
-      s.conflicted,
-      s.integration,
-    );
-    const subs = await Promise.all(
-      s.submodules.map(async (sub) => {
-        let files: FileStatus[] = [];
-        let branch: string | null = null;
-        let ahead = 0;
-        let behind = 0;
-        let conflicted: string[] = [];
-        let integration: IntegrationKind = "None";
-        // 未初始化的子仓库没有 .git,无法读状态。
-        if (sub.status !== "Uninitialized") {
-          try {
-            const ss = await invoke<RepoStatus>("repo_status", {
-              path: joinPath(path, sub.path),
-            });
-            files = ss.files;
-            branch = ss.branch;
-            ahead = ss.ahead;
-            behind = ss.behind;
-            conflicted = ss.conflicted;
-            integration = ss.integration;
-          } catch {
-            // 子仓库读取失败(损坏等)时留空,不阻塞整体加载。
-          }
-        }
-        return buildRepoView(
-          joinPath(path, sub.path),
-          sub.path,
-          false,
-          sub.path,
-          sub.status,
-          branch,
-          ahead,
-          behind,
-          files,
-          conflicted,
-          integration,
-        );
-      }),
-    );
-    repos = [main, ...subs];
+    return { ...result, conflictState };
+  }
+
+  function applySnapshot(snapshot: Awaited<ReturnType<typeof readProject>>) {
+    repos = snapshot.repos;
+    conflictState = snapshot.conflictState;
+    workspaceWarnings = [...(project?.warnings ?? []), ...snapshot.warnings];
   }
 
   // ── 数据加载 ──
@@ -572,36 +538,40 @@
     showProjectPicker = !showProjectPicker;
   }
 
-  function handleProjectSelect(selectedPath: string) {
-    showProjectPicker = false;
-    openProject(selectedPath);
-  }
-
+  let loadVersion = 0;
   async function openProject(projectPath: string) {
-    path = projectPath;
-    await load();
-  }
-
-  async function load() {
-    if (!path.trim()) return;
+    const version = ++loadVersion;
     loading = true;
-    error = "";
-    status = null;
-    repos = [];
-    selectedRepoPath = null;
-    selectedFilePath = null;
-    selectedFile = null;
     try {
-      await invoke("check_git"); // git 不在 PATH 时给友好提示(Windows 不自带)
-      await reload();
-      // 启动文件监视(自动切仓:start_watch 内部会停旧启新)
-      invoke("start_watch", { path }).catch(() => {});
-      // 加载成功后保存到历史
-      await invoke("add_recent_project", { path });
-    } catch (e) {
-      error = String(e);
+      await invoke("check_git");
+      const next = await invoke<Project>("discover_project", {
+        path: projectPath,
+      });
+      const snapshot = await readProject(next);
+      if (version !== loadVersion) return;
+      if (!snapshot.repos.length) throw new Error(snapshot.warnings.join("\n"));
+      project = next;
+      applySnapshot(snapshot);
+      path = repos[0].path;
+      error = "";
+      clearFileSelection();
+      amendMode = false;
+      commitMessage = "";
+      commitMessages = {};
+      aiError = {};
+      commitResult = "";
+      showProjectPicker = false;
+      const paths = next.roots.length
+        ? next.roots.map((root) => root.path)
+        : [next.path];
+      await invoke("start_watch", { paths }).catch((e) =>
+        showToast("文件监听启动失败：" + e, "error"),
+      );
+      await invoke("add_recent_project", { path: next.path }).catch((e) =>
+        showToast("保存最近项目失败：" + e, "error"),
+      );
     } finally {
-      loading = false;
+      if (version === loadVersion) loading = false;
     }
   }
 
@@ -610,19 +580,28 @@
     const initLoad = async () => {
       try {
         const lastProject = await invoke<string | null>("get_last_project");
-        if (lastProject) {
+        if (lastProject && !loadVersion) {
           await openProject(lastProject);
         }
       } catch (e) {
-        console.error("无法加载上次项目:", e);
+        error = "无法加载上次项目：" + String(e);
       }
     };
     initLoad();
   });
 
   async function refresh() {
-    await reload();
-    await reconcileSelection();
+    if (!project || loading) return;
+    const version = ++loadVersion;
+    try {
+      const snapshot = await readProject(project);
+      if (version !== loadVersion) return;
+      applySnapshot(snapshot);
+      if (workspace) historyView?.refreshHistory();
+      await reconcileSelection();
+    } catch (e) {
+      if (version === loadVersion) error = String(e);
+    }
   }
 
   // 刷新后保持原选中文件并重新懒加载其 diff;若它已消失则清空选中。
@@ -643,10 +622,21 @@
         }
       }
     }
+    clearFileSelection();
+  }
+
+  function selectRoot(repoPath: string) {
+    if (!workspace || path === repoPath || amendMode || operating) return;
+    path = repoPath;
+    clearFileSelection();
+  }
+
+  function clearFileSelection() {
     selectedRepoPath = null;
     selectedFilePath = null;
     selectedFile = null;
     selectedLines = new Map();
+    diffLoading = false;
   }
 
   async function selectFile(
@@ -654,6 +644,7 @@
     entry: FileEntry,
     list: "unstaged" | "staged",
   ) {
+    selectRoot(repoPath);
     selectedRepoPath = repoPath;
     selectedFilePath = entry.path;
     activeList = list;
@@ -672,6 +663,10 @@
     keepStale = false,
   ) {
     const prev = keepStale ? selectedFile : null;
+    const stillSelected = () =>
+      selectedRepoPath === repoPath &&
+      selectedFilePath === filePath &&
+      activeList === list;
     if (!keepStale) diffLoading = true;
     try {
       const cmd =
@@ -682,13 +677,15 @@
         path: repoPath,
         file: filePath,
       });
+      if (!stillSelected()) return;
       selectedFile = next;
       if (keepStale && !sameDiff(prev, next)) selectedLines = new Map();
     } catch (e) {
+      if (!stillSelected()) return;
       error = String(e);
       selectedFile = null;
     } finally {
-      if (!keepStale) diffLoading = false;
+      if (stillSelected()) diffLoading = false;
     }
   }
 
@@ -814,16 +811,19 @@
     }
   }
 
-  // amend:勾选时预填主仓库上次 message;仅修改主仓库上次提交。
+  // amend 期间锁定目标仓库,避免用其它仓库的提交信息修改 HEAD。
   async function toggleAmend(checked: boolean) {
     amendMode = checked;
     if (checked) {
+      const target = path;
       try {
-        commitMessage = await invoke<string>("repo_commit_message", {
-          path,
+        const message = await invoke<string>("repo_commit_message", {
+          path: target,
           sha: "HEAD",
         });
+        if (amendMode && path === target) commitMessage = message;
       } catch (e) {
+        if (path !== target) return;
         error = String(e);
         amendMode = false;
       }
@@ -833,18 +833,22 @@
   }
 
   async function doAmend() {
-    if (!commitMessage.trim()) return;
-    // 提交前检查(amend 仅主仓)。
-    if (!(await runPrecommitCheck([path]))) return;
+    if (!activeRepo || !commitMessage.trim()) return;
+    const target = path;
+    if (!(await runPrecommitCheck([target])) || target !== path) return;
     operating = true;
     error = "";
     commitResult = "";
     const message = commitMessage;
     try {
-      await invoke<string>("repo_commit", { path, message, amend: true });
+      await invoke<string>("repo_commit", {
+        path: target,
+        message,
+        amend: true,
+      });
       commitMessage = "";
       amendMode = false;
-      commitResult = "已修改主仓库上次提交";
+      commitResult = "已修改" + amendLabel + "上次提交";
       await refresh();
     } catch (e) {
       error = String(e);
@@ -931,71 +935,50 @@
     });
   }
 
-  // 提交所有有暂存改动的仓库。
-  // - 启用 AI 且非 amend:每仓库用各自 commitMessages[path](空则跳过)
-  // - 否则(未启用 / amend):所有仓库共用 commitMessage(原逻辑,零改动)
+  // 固定本次提交的仓库和消息。先提交深层子模块,再提交父仓。
   async function doCommit() {
-    const targets = [...stagedRepos].sort(
-      (a, b) => Number(a.isMain) - Number(b.isMain),
-    );
-
-    // 提交前检查:有警告弹框,取消则中止(对标 WebStorm)。
-    if (!(await runPrecommitCheck(targets.map((r) => r.path)))) return;
-
-    if (aiEnabled && !amendMode) {
-      if (totalStaged === 0) return;
-      operating = true;
-      error = "";
-      commitResult = "";
-      try {
-        let count = 0;
-        for (const r of targets) {
-          const message = commitMessages[r.path] ?? "";
-          if (!message.trim()) continue;
-          await invoke<string>("repo_commit", {
-            path: r.path,
-            message,
-            amend: false,
-          });
-          count++;
-        }
-        if (count === 0) {
-          commitResult = "没有可提交的信息(请先填写或生成提交信息)";
-        } else {
-          commitMessages = {};
-          aiError = {};
-          commitResult = `已提交 ${count} 个仓库`;
-          await refresh();
-          if (commitThenPush) await pushAfterCommit(targets);
-        }
-      } catch (e) {
-        error = String(e);
-      } finally {
-        operating = false;
-      }
+    if (operating || amendMode || !totalStaged) return;
+    const targets = stagedRepos
+      .map((repo) => ({
+        repo,
+        message: aiEnabled ? (commitMessages[repo.path] ?? "") : commitMessage,
+      }))
+      .filter(({ message }) => message.trim())
+      .sort((a, b) => b.repo.depth - a.repo.depth);
+    if (!targets.length) {
+      commitResult = "没有可提交的信息(请先填写或生成提交信息)";
       return;
     }
-
-    // ── 原逻辑:未启用 AI / amend 模式 ──
-    if (totalStaged === 0 || !commitMessage.trim()) return;
     operating = true;
     error = "";
     commitResult = "";
-    const message = commitMessage;
+    const committed: RepoView[] = [];
     try {
-      for (const r of targets) {
-        await invoke<string>("repo_commit", {
-          path: r.path,
-          message,
-          amend: false,
-        });
+      if (!(await runPrecommitCheck(targets.map(({ repo }) => repo.path))))
+        return;
+      for (const { repo, message } of targets) {
+        try {
+          await invoke<string>("repo_commit", {
+            path: repo.path,
+            message,
+            amend: false,
+          });
+        } catch (e) {
+          error = repo.label + " 提交失败：" + String(e);
+          break;
+        }
+        committed.push(repo);
+        if (aiEnabled) {
+          delete commitMessages[repo.path];
+          delete aiError[repo.path];
+        }
       }
-      commitMessage = "";
-      commitResult = `已提交 ${targets.length} 个仓库`;
+      const completed = committed.length === targets.length;
+      if (completed && !aiEnabled) commitMessage = "";
+      if (committed.length)
+        commitResult = "已提交 " + committed.length + " 个仓库";
       await refresh();
-      if (commitThenPush) await pushAfterCommit(targets);
-    } catch (e) {
-      error = String(e);
+      if (completed && commitThenPush) await pushAfterCommit(committed);
     } finally {
       operating = false;
     }
@@ -1025,11 +1008,14 @@
   // ── 子仓库管理(在主仓库执行 git submodule ...) ──
   // 同步子仓库 URL 配置(git submodule sync)。
   async function syncSubmodule(repo: RepoView) {
-    if (!repo.subRelPath) return;
+    if (!repo.parentPath || !repo.subRelPath) return;
     operating = true;
     error = "";
     try {
-      await invoke("repo_submodule_sync", { path, subPath: repo.subRelPath });
+      await invoke("repo_submodule_sync", {
+        path: repo.parentPath,
+        subPath: repo.subRelPath,
+      });
       await refresh();
     } catch (e) {
       error = String(e);
@@ -1039,45 +1025,30 @@
   }
 
   // ── 远程操作 ──
-  // 全部更新:主仓库整合 + 各子仓库在各自当前分支更新。
-  async function openUpdateAll() {
-    if (!status) return;
-    updateSubmodules = status.submodules;
-    updateTitle = "全部更新";
-    updateSubsOnly = false;
+  // 单仓项目先走主仓整合。工作区和行内操作按清单依次处理,父仓排在子模块前。
+  async function openUpdate(
+    targets: RepoView[],
+    title: string,
+    includeMain = false,
+  ) {
+    updateSubmodules = targets.filter(
+      (repo) => repo.subStatus !== "Unavailable",
+    );
+    if (!includeMain && !updateSubmodules.length) return;
+    updateTitle = title;
+    updateSubsOnly = !includeMain;
     error = "";
     await triggerUpdate(path);
   }
 
-  // 仅更新主仓库(弹层不带子仓库)。
-  async function openUpdateMain() {
-    updateSubmodules = [];
-    updateTitle = "更新主仓库";
-    updateSubsOnly = false;
-    error = "";
-    await triggerUpdate(path);
+  function openUpdateAll() {
+    return openUpdate(workspace ? repos : submodules, "全部更新", !workspace);
   }
 
-  // 顶部「更新子仓库」:对所有子仓库按状态自动分流(未初始化→init,已初始化→on-branch 更新),不动主仓。
-  async function openUpdateSubs() {
-    if (!status) return;
-    updateSubmodules = status.submodules;
-    updateTitle = "更新子仓库";
-    updateSubsOnly = true;
-    error = "";
-    await triggerUpdate(path);
-  }
-
-  // 行内「更新」:单个子仓在当前分支更新,复用 UpdateView 冲突流程。
-  async function openUpdateSub(repo: RepoView) {
-    if (!status || !repo.subRelPath) return;
-    const sub = status.submodules.find((s) => s.path === repo.subRelPath);
-    if (!sub) return;
-    updateSubmodules = [sub];
-    updateTitle = `更新子仓库 · ${repo.label}`;
-    updateSubsOnly = true;
-    error = "";
-    await triggerUpdate(path);
+  function openUpdateRepo(repo: RepoView) {
+    return repo.isMain
+      ? openUpdate([], "更新主仓库", true)
+      : openUpdate([repo], "更新 · " + repo.label);
   }
 
   // 统一更新入口:读 silent_update 设置,开启则后台静默执行,否则弹 UpdateView。
@@ -1101,10 +1072,10 @@
   }
 
   // 静默更新:后台执行,不弹 UpdateView。成功 toast 提示;失败 toast 报错;
-  // 冲突仍弹 UpdateView(其 onMount 会通过 resume_conflicts 进冲突解决)。
+  // 冲突时弹 UpdateView,根据目标仓库的冲突状态续跑。
   async function silentUpdateRun(opts: {
     path: string;
-    submodules: { name: string; path: string; status: string }[];
+    submodules: UpdateTarget[];
     subsOnly: boolean;
     title: string;
   }) {
@@ -1147,7 +1118,10 @@
           opId: crypto.randomUUID(),
           options,
         });
-        if (typeof outcome === "object" && "Conflicted" in outcome) {
+        if (
+          typeof outcome === "object" &&
+          ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
+        ) {
           // 主仓冲突:弹 UpdateView 走冲突解决。
           closeToast();
           showUpdate = true;
@@ -1161,52 +1135,31 @@
       }
 
       // 逐个更新子仓(同 UpdateView.processSubmodulesFrom 逻辑)。
-      for (const sub of opts.submodules) {
-        if (sub.status === "Uninitialized") {
-          try {
-            await invoke("repo_submodule_update", {
-              path: opts.path,
-              subPath: sub.path,
-            });
-            lines.push(`${sub.path}:已初始化`);
-          } catch (e) {
-            lines.push(`${sub.path}:初始化失败 ${String(e)}`);
-            hasWarn = true;
+      for (const [index, sub] of opts.submodules.entries()) {
+        try {
+          const r = await updateTarget(sub, options);
+          if (typeof r === "object" && !("Updated" in r)) {
+            // 主仓及之前的目标已经处理完毕,弹窗从当前冲突仓开始续跑。
+            updateSubmodules = opts.submodules.slice(index);
+            updateSubsOnly = true;
+            if (lines.length)
+              showToast(lines.join("\n"), hasWarn ? "error" : "info", 6000);
+            else closeToast();
+            showUpdate = true;
+            return;
           }
-          continue;
+          const d = describeSubResult(r);
+          lines.push(sub.label + "：" + d);
+          if (d.includes("跳过")) hasWarn = true;
+        } catch (e) {
+          lines.push(sub.label + "：更新失败 " + String(e));
+          hasWarn = true;
         }
-        const r = await invoke<
-          | "UpToDate"
-          | "SyncedToRecorded"
-          | "SkippedNoUpstream"
-          | { Updated: { commits: number } }
-          | {
-              Conflicted: {
-                repo_path: string;
-                files: string[];
-                autostash: unknown;
-              };
-            }
-          | { StashConflict: { repo_path: string; files: string[] } }
-        >("repo_update_submodule_on_branch", {
-          path: opts.path,
-          subPath: sub.path,
-          options,
-        });
-        if (typeof r === "object" && "Conflicted" in r) {
-          // 子仓冲突:弹 UpdateView(其会重跑,主仓 AlreadyUpToDate,冲突子仓进 ConflictView)。
-          closeToast();
-          showUpdate = true;
-          return;
-        }
-        const d = describeSubResult(r);
-        lines.push(`${sub.path}:${d}`);
-        if (d.includes("跳过") || d.includes("冲突")) hasWarn = true;
       }
 
       showToast(
         (hasWarn ? "更新完成(有警告):\n" : "更新完成:\n") + lines.join("\n"),
-        "success",
+        hasWarn ? "error" : "success",
         hasWarn ? 6000 : 3500,
       );
     } catch (e) {
@@ -1262,10 +1215,14 @@
   ): string {
     if (typeof r === "string") {
       switch (r) {
+        case "Initialized":
+          return "已初始化";
         case "UpToDate":
           return "已是最新";
         case "SyncedToRecorded":
           return "已同步到记录提交";
+        case "SkippedDetached":
+          return "跳过:游离 HEAD";
         case "SkippedNoUpstream":
           return "跳过:无上游分支";
         default:
@@ -1343,7 +1300,7 @@
     }
     const lines: string[] = [];
     const rejected: RepoView[] = [];
-    for (const r of repos) {
+    for (const r of [...initializedRepos].sort((a, b) => b.depth - a.depth)) {
       try {
         const out = await invoke<PushOutcome>("repo_push", { path: r.path });
         if (out === "NonFastForward") {
@@ -1357,8 +1314,8 @@
         lines.push(`${r.label}：推送失败 ${String(e)}`);
       }
     }
-    operating = false;
     await refresh();
+    operating = false;
     if (rejected.length === 0) {
       // 无远端领先:底部 toast 显示推送结果(失败→error,成功→success)。
       const failed = lines.some((l) => l.includes("失败"));
@@ -1372,7 +1329,12 @@
 
     if (silent) {
       // 静默模式:中间结果不单独展示,由 toast 汇总更新后推送的完整结果。
-      await silentUpdateThenPushBatch(rejected, lines);
+      operating = true;
+      try {
+        await silentUpdateThenPushBatch(rejected, lines);
+      } finally {
+        operating = false;
+      }
       return;
     }
 
@@ -1467,16 +1429,14 @@
         opId: crypto.randomUUID(),
         options,
       });
-      if (typeof outcome === "object" && "Conflicted" in outcome) {
+      if (
+        typeof outcome === "object" &&
+        ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
+      ) {
         // 冲突:弹 UpdateView(pushAfterSuccess=true,解决后自动推送)。
         // 清空 pushQueue 避免UpdateView onFinished 推进连环弹窗。
         pushQueue = [];
-        pushAfterSuccess = true;
-        pushTargetPath = repo.path;
-        updateSubmodules = [];
-        updateTitle = `更新后推送 · ${repo.label}`;
-        updateSubsOnly = false;
-        showUpdate = true;
+        openUpdateThenPush(repo);
         return null;
       }
       // 更新成功 → 推送。
@@ -1584,7 +1544,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="picker-modal" onclick={(e) => e.stopPropagation()}>
-        <ProjectPicker onselect={handleProjectSelect} />
+        <ProjectPicker onselect={openProject} />
       </div>
     </div>
   {/if}
@@ -1596,15 +1556,21 @@
   <AskpassDialog />
 
   <!-- ── 顶栏 ── -->
-  <header class="topbar">
+  <header class="topbar" data-tauri-drag-region>
     <span class="logo">GitSail</span>
     <div class="path-bar">
-      {#if status}
+      {#if project}
         <button
           class="current-path"
           onclick={toggleProjectPicker}
-          disabled={loading}
-          title="点击切换项目 · {path}">{repoLabel(path)}</button
+          disabled={loading || operating || generating}
+          title="点击切换项目 · {project.path}"
+          >{repoLabel(project.path)}{workspace
+            ? " · " +
+              (repos.length - submodules.length) +
+              " 个仓库" +
+              (submodules.length ? " · " + submodules.length + " 个子模块" : "")
+            : ""}</button
         >
         <button
           class="btn-refresh"
@@ -1620,19 +1586,19 @@
         >
       {/if}
     </div>
-    {#if status}
+    {#if project && repos.length}
       <div class="remote-actions">
         <!-- 日常主操作常驻可见,不埋进菜单 -->
         <button
           class="btn-remote"
           disabled={loading || operating}
-          title="更新主仓库，并把各子仓库拉取到各自远程最新"
+          title="将各仓库更新到各自远程最新提交"
           onclick={openUpdateAll}>全部更新</button
         >
         <button
           class="btn-remote"
           disabled={loading || operating || !repos.some((r) => r.ahead > 0)}
-          title="推送主仓库及各子仓库到各自远程"
+          title="将各仓库推送到各自远程"
           onclick={doPushAll}>全部推送</button
         >
         <!-- 次要操作收进「⋯ 更多」,给顶栏减负 -->
@@ -1641,7 +1607,7 @@
             class="btn-remote"
             class:active={showMore}
             disabled={loading || operating}
-            title="更多操作：更新子仓库 / Stash / Tags"
+            title="更多操作：Stash / Tags / 远程仓库"
             onclick={() => (showMore = !showMore)}>⋯ 更多</button
           >
           {#if showMore}
@@ -1653,18 +1619,23 @@
               onclick={() => (showMore = false)}
             ></button>
             <div class="more-menu" role="menu">
+              {#if !workspace || submodules.length}
+                <button
+                  class="more-item"
+                  role="menuitem"
+                  disabled={!submodules.some(
+                    (repo) => repo.subStatus !== "Unavailable",
+                  )}
+                  title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
+                  onclick={() => {
+                    showMore = false;
+                    openUpdate(submodules, "更新子仓库");
+                  }}>更新子仓库</button
+                >
+              {/if}
               <button
                 class="more-item"
-                role="menuitem"
-                disabled={subCount === 0}
-                title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
-                onclick={() => {
-                  showMore = false;
-                  openUpdateSubs();
-                }}>更新子仓库</button
-              >
-              <button
-                class="more-item"
+                disabled={!activeRepo}
                 role="menuitem"
                 title="储藏管理：把工作区改动暂存起来，或应用/弹出/丢弃已有储藏（git stash）"
                 onclick={() => {
@@ -1674,6 +1645,7 @@
               >
               <button
                 class="more-item"
+                disabled={!activeRepo}
                 role="menuitem"
                 title="标签管理：列出/删除/推送 tag，或在 HEAD 创建 tag（git tag）"
                 onclick={() => {
@@ -1683,6 +1655,7 @@
               >
               <button
                 class="more-item"
+                disabled={!activeRepo}
                 role="menuitem"
                 title="远程仓库管理：添加/修改/删除 remote（git remote）"
                 onclick={() => {
@@ -1692,6 +1665,7 @@
               >
               <button
                 class="more-item"
+                disabled={!activeRepo}
                 role="menuitem"
                 title="清理未跟踪文件：预览并删除工作区里未跟踪的文件（git clean，不含被忽略的文件）"
                 onclick={() => {
@@ -1730,14 +1704,37 @@
     >
       History
     </button>
+    {#if workspace}
+      <label class="root-picker">
+        当前仓库
+        <select
+          value={path}
+          onchange={(e) => selectRoot(e.currentTarget.value)}
+          disabled={operating ||
+            amendMode ||
+            loading ||
+            !initializedRepos.length}
+          title={path}
+        >
+          {#if !activeRepo}<option value={path} disabled>仓库不可用</option
+            >{/if}
+          {#each initializedRepos as repo (repo.path)}
+            <option value={repo.path}>{repo.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
   </nav>
 
+  {#if workspaceWarnings.length}
+    <pre class="error">{workspaceWarnings.join("\n")}</pre>
+  {/if}
   {#if tab === "changes"}
     {#if error}
       <pre class="error">{error}</pre>
     {/if}
 
-    {#if status}
+    {#if project}
       {#if inConflict && conflictState}
         <div class="conflict-banner" role="alert">
           <span class="cb-icon">⚠</span>
@@ -1773,7 +1770,7 @@
         <div class="conflict-banner" role="alert">
           <span class="cb-icon">⚠</span>
           <span class="cb-text">
-            子仓库「{sub.label}」·
+            {sub.parentPath ? "子模块" : "仓库"}「{sub.label}」·
             {#if sub.conflicted.length > 0}
               {sub.conflicted.length} 个冲突文件
             {:else}
@@ -1791,7 +1788,7 @@
       {/each}
       <div class="split">
         <!-- ── 左侧:主仓库 + 各子仓库,每个都能独立暂存/提交 ── -->
-        <aside class="file-list">
+        <aside class="file-list" class:workspace>
           <div class="repo-scroll">
             <!-- 未暂存区:各仓库分组(含仓库操作按钮) + 未暂存目录树 -->
             <section class="zone">
@@ -1801,16 +1798,24 @@
                 <span class="zone-badge">{totalUnstaged}</span>
               </h2>
               {#each repos as repo (repo.path)}
-                <div class="repo-group">
+                <div
+                  class="repo-group"
+                  class:module={workspace && repo.parentPath !== null}
+                  style:--depth={repo.depth}
+                >
                   <div class="repo-grouphead">
-                    {#if repo.isMain}
+                    {#if workspace && !repo.parentPath}
+                      <span class="repo-title" title={repo.path}
+                        >{repo.label}</span
+                      >
+                    {:else if repo.isMain}
                       <span class="repo-title main">主仓库 · {repo.label}</span>
                     {:else}
                       <span class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
                         >●</span
                       >
                       <span class="repo-title" title={repo.path}
-                        >{repo.label}</span
+                        >{workspace ? repo.subRelPath : repo.label}</span
                       >
                       <span class="sub-state"
                         >{repo.subStatus
@@ -1832,7 +1837,7 @@
                             >↓{repo.behind}</span
                           >{/if}
                       </button>
-                    {:else if repo.subStatus !== "Uninitialized"}
+                    {:else if isInitialized(repo)}
                       <button
                         class="repo-branch-btn"
                         onclick={() => (branchPickerRepo = repo.path)}
@@ -1842,7 +1847,7 @@
                       </button>
                     {/if}
                   </div>
-                  {#if repo.isMain}
+                  {#if isInitialized(repo)}
                     <div class="repo-manage">
                       <button
                         class="sub-btn sub-btn-stage"
@@ -1853,46 +1858,36 @@
                       <button
                         class="sub-btn sub-btn-update"
                         disabled={operating}
-                        title="更新主仓库:走 update 流程,可处理冲突"
-                        onclick={openUpdateMain}>↓ 更新</button
+                        title="更新此仓库的当前分支"
+                        onclick={() => openUpdateRepo(repo)}>↓ 更新</button
                       >
                       <button
                         class="sub-btn sub-btn-push"
                         disabled={operating || repo.ahead === 0}
-                        title="推送主仓库当前分支到远程"
+                        title="推送此仓库当前分支到远程"
                         onclick={() => openPushDialog(repo)}>↑ 推送</button
                       >
-                    </div>
-                  {:else if repo.subStatus !== "Uninitialized"}
-                    <div class="repo-manage">
-                      <button
-                        class="sub-btn sub-btn-stage"
-                        disabled={operating || repo.unstaged.length === 0}
-                        title="暂存该仓库全部改动"
-                        onclick={() => stageAll(repo.path)}>+ 全部暂存</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-update"
-                        disabled={operating}
-                        title="在当前分支上更新（留在原分支）"
-                        onclick={() => openUpdateSub(repo)}>↓ 更新</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-push"
-                        disabled={operating || repo.ahead === 0}
-                        title="推送子仓库当前分支到远程"
-                        onclick={() => openPushDialog(repo)}>↑ 推送</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-sync"
-                        disabled={operating}
-                        title="同步子仓库 URL 配置（sync）"
-                        onclick={() => syncSubmodule(repo)}>⇄ 同步</button
-                      >
+                      {#if repo.parentPath}
+                        <button
+                          class="sub-btn sub-btn-sync"
+                          disabled={operating}
+                          title="同步子仓库 URL 配置（sync）"
+                          onclick={() => syncSubmodule(repo)}>⇄ 同步</button
+                        >
+                      {/if}
                     </div>
                   {/if}
                   {#if repo.subStatus === "Uninitialized"}
-                    <p class="muted">未初始化 — 点顶部「更新子仓库」</p>
+                    <div class="repo-manage">
+                      <button
+                        class="sub-btn sub-btn-update"
+                        disabled={operating}
+                        onclick={() => openUpdateRepo(repo)}
+                        >初始化子模块</button
+                      >
+                    </div>
+                  {:else if repo.subStatus === "Unavailable"}
+                    <p class="muted">子模块无法读取</p>
                   {:else if repo.unstaged.length === 0 && !clActive(repo.path)}
                     <p class="muted">无改动</p>
                   {:else}
@@ -2058,7 +2053,7 @@
                                 >↓{repo.behind}</span
                               >{/if}
                           </button>
-                        {:else if repo.subStatus !== "Uninitialized"}
+                        {:else if isInitialized(repo)}
                           <button
                             class="repo-branch-btn"
                             onclick={() => (branchPickerRepo = repo.path)}
@@ -2110,10 +2105,12 @@
                           >主仓库 · {repo.label}</span
                         >
                       {:else}
-                        <span
-                          class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
-                          >●</span
-                        >
+                        {#if repo.parentPath}
+                          <span
+                            class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
+                            >●</span
+                          >
+                        {/if}
                         <span class="repo-title" title={repo.path}
                           >{repo.label}</span
                         >
@@ -2153,10 +2150,10 @@
               <input
                 type="checkbox"
                 checked={amendMode}
-                disabled={operating}
+                disabled={operating || (!amendMode && !activeRepo)}
                 onchange={(e) => toggleAmend(e.currentTarget.checked)}
               />
-              修改主仓库上次提交（amend）
+              修改{amendLabel}上次提交（amend）
             </label>
             {#if aiEnabled && !amendMode && totalStaged > 0}
               <!-- ── AI 多框列表:每仓库独立 message + 生成按钮 ── -->
@@ -2210,7 +2207,7 @@
                 disabled={operating}></textarea>
               {#if amendMode}
                 <p class="commit-targets muted">
-                  amend 仅改主仓库上次提交；子仓库改动请取消勾选后单独提交
+                  仅修改{amendLabel}的上次提交
                 </p>
               {:else}
                 <p class="commit-targets">将提交：{commitSummary}</p>
@@ -2230,15 +2227,19 @@
                 {/if}
                 <button
                   class="btn-commit"
-                  disabled={operating || !commitMessage.trim()}
+                  disabled={operating ||
+                    !commitMessage.trim() ||
+                    (amendMode && !activeRepo)}
                   onclick={amendMode ? doAmend : doCommit}
                   title={amendMode
-                    ? "用当前消息修改主仓库的上次提交（git commit --amend）"
+                    ? "用当前消息修改" +
+                      amendLabel +
+                      "的上次提交（git commit --amend）"
                     : commitThenPush
                       ? "提交并推送：提交到所有有暂存内容的仓库，成功后自动推送"
                       : "把暂存的改动提交到所有有暂存内容的仓库（统一提交）"}
                   >{amendMode
-                    ? "修改主仓库上次提交"
+                    ? "修改上次提交"
                     : commitThenPush
                       ? `提交并推送（${totalStaged} 个文件）`
                       : `提交（${totalStaged} 个文件）`}</button
@@ -2290,24 +2291,30 @@
       </div>
     {/if}
 
-    {#if !status && !error && !loading}
-      <p class="hint">打开一个 Git 仓库以查看 Changes</p>
+    {#if !project && !error && !loading}
+      <p class="hint">打开 Git 仓库或工作区以查看 Changes</p>
     {/if}
-  {:else if tab === "history"}
-    <HistoryView
-      {path}
-      submodules={status?.submodules ?? []}
-      onFileHistory={(filePath, repoPath) => {
-        fileHistoryPath = filePath;
-        fileHistoryRepoPath = repoPath;
-        showFileHistory = true;
-      }}
-      onUndoable={showUndoToast}
-    />
+  {:else if tab === "history" && project && repos.length}
+    {#key JSON.stringify([project.path, workspaceRoots])}
+      <HistoryView
+        bind:this={historyView}
+        path={project.path}
+        roots={workspaceRoots}
+        activePath={path}
+        onSelectRoot={selectRoot}
+        {submodules}
+        onFileHistory={(filePath, repoPath) => {
+          fileHistoryPath = filePath;
+          fileHistoryRepoPath = repoPath;
+          showFileHistory = true;
+        }}
+        onUndoable={showUndoToast}
+      />
+    {/key}
   {/if}
 
   <!-- ── 全部更新弹层(主仓库 update + 各子仓库 update --remote) ── -->
-  {#if showUpdate && status}
+  {#if showUpdate && project}
     <div class="update-overlay">
       <div class="update-modal">
         <!-- key 绑定目标仓:队列推进时(pushTargetPath 变)强制重新挂载,重跑 onMount。 -->
@@ -2512,10 +2519,10 @@
   {/if}
 
   <!-- ── Stash 储藏管理 ── -->
-  {#if showStash && status}
+  {#if showStash && project}
     <StashView
-      repos={stashableRepos}
-      initialPath={selectedRepoPath ?? path}
+      repos={initializedRepos}
+      initialPath={workspace ? path : (selectedRepoPath ?? path)}
       onClose={() => (showStash = false)}
       onChanged={refresh}
       onUndoable={showUndoToast}
@@ -2523,7 +2530,7 @@
   {/if}
 
   <!-- ── Tag 管理 ── -->
-  {#if showTags && status}
+  {#if showTags && activeRepo}
     <TagView {path} onClose={() => (showTags = false)} onChanged={refresh} />
   {/if}
 
@@ -2592,6 +2599,17 @@
     height: 100vh;
   }
 
+  /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
+  main::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    border: 0.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    pointer-events: none;
+    z-index: 100000;
+  }
+
   /* ═══ Global focus ring ═══ */
   :global(*:focus-visible) {
     outline: 2px solid var(--accent-cyan);
@@ -2648,6 +2666,10 @@
     position: relative;
     z-index: 2;
   }
+  /* 透明主题使用 overlay 标题栏：内容铺到窗口顶部，给红绿灯让出高度 */
+  :global(body[data-theme="transparent"]) .topbar {
+    padding-top: calc(var(--topbar-py, 8px) + 28px);
+  }
   /* Subtle top-edge accent line */
   .topbar::before {
     content: "";
@@ -2688,8 +2710,26 @@
     display: flex;
     gap: 6px;
     flex: 1;
+    min-width: 0;
+  }
+  .root-picker {
+    display: flex;
+    align-items: center;
+    margin-left: auto;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+  .root-picker select {
+    max-width: min(42vw, 380px);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    padding: 4px 6px;
   }
   .current-path {
+    min-width: 0;
     flex: 1;
     max-width: 360px;
     background: var(--bg-surface) !important;
@@ -2933,7 +2973,7 @@
     background: rgba(188, 140, 255, 0.15);
     color: var(--accent-purple);
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
     border: 1px solid rgba(188, 140, 255, 0.2);
   }
@@ -2978,7 +3018,7 @@
   /* ═══ BADGES ═══ */
   .badge {
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
   }
   .ahead {
@@ -3120,6 +3160,18 @@
     flex-direction: column;
     background: var(--bg-base);
   }
+  .file-list.workspace {
+    width: clamp(280px, 28vw, 360px);
+  }
+  .workspace .repo-grouphead {
+    flex-wrap: wrap;
+  }
+  .workspace .repo-title {
+    flex: 1 0 auto;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .repo-scroll {
     flex: 1;
     overflow-y: auto;
@@ -3253,7 +3305,7 @@
     margin-left: auto;
     background: transparent;
     border: 1px solid var(--border-default);
-    border-radius: 10px;
+    border-radius: 16px;
     font-size: 10px;
     padding: 1px 8px;
     font-weight: 600;
@@ -3303,6 +3355,10 @@
     border: 1px solid var(--border-dim);
     border-radius: var(--radius-md);
     overflow: hidden;
+  }
+  .repo-group.module {
+    margin-left: calc(8px + min(var(--depth), 4) * 14px);
+    border-left: 2px solid var(--border-default);
   }
   .repo-grouphead {
     display: flex;
@@ -3522,7 +3578,8 @@
   .sub-dirty {
     color: var(--accent-gold);
   }
-  .sub-detached {
+  .sub-detached,
+  .sub-unavailable {
     color: var(--color-error);
   }
   .sub-uninitialized {

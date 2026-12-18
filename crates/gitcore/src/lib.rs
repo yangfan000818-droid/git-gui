@@ -31,6 +31,7 @@ mod tags;
 mod topology;
 mod undo;
 mod update;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +46,10 @@ pub use diff3::{MergeRegion, RegionKind};
 pub use error::{Error, AUTH_CANCELLED_MARKER};
 pub use git::{set_process_env, CancelToken, Progress};
 pub use hunk::{DiffLine, FileDiff, Hunk, LineKind};
-pub use log::{BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog, MergedLogEntry};
+pub use log::{
+    log_roots, log_roots_topology, BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog,
+    MergedLogEntry,
+};
 pub use precommit::{PrecommitReport, PrecommitWarning, WarningKind};
 pub use push::{PushOutcome, PushPreview};
 pub use rebase::{RebaseAction, RebaseItem};
@@ -65,6 +69,7 @@ pub use update::{
     ConflictState, IntegrationKind, IntegrationStrategy, PendingConflicts, SubmoduleUpdate,
     UpdateOptions, UpdateOutcome,
 };
+pub use workspace::{discover_project, Project};
 
 /// 一个 git 工作区的句柄;所有操作相对它执行。
 #[derive(Debug, Clone)]
@@ -73,13 +78,33 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// 绑定到一个已存在的 git 工作区。
+    /// 绑定到工作树根。子目录由 discover_project 解析,避免失效的子模块回退到父仓。
     pub fn open(workdir: impl Into<PathBuf>) -> Result<Self, Error> {
         let repo = Repo {
             workdir: workdir.into(),
         };
-        repo.git(&["rev-parse", "--git-dir"])?; // 验证确实是 git 仓库
+        if !repo.workdir.join(".git").try_exists()?
+            || !repo
+                .git(&["rev-parse", "--show-prefix"])?
+                .trim_end_matches(['\r', '\n'])
+                .is_empty()
+        {
+            return Err(Error::Precondition(format!(
+                "仓库根目录已失效，请刷新项目：{}",
+                repo.workdir.display()
+            )));
+        }
         Ok(repo)
+    }
+
+    /// 关联工作树独立保存 HEAD 等状态,与主工作树共享 refs 和 packed-refs。
+    pub fn git_directories(&self) -> Result<(PathBuf, PathBuf), Error> {
+        let output = self.git(&["rev-parse", "--git-dir", "--git-common-dir"])?;
+        let mut lines = output.lines();
+        let (Some(dir), Some(common)) = (lines.next(), lines.next()) else {
+            return Err(Error::Parse("无法定位工作树的 Git 目录".into()));
+        };
+        Ok((self.workdir.join(dir), self.workdir.join(common)))
     }
 
     /// 工作区根目录。
@@ -696,6 +721,11 @@ impl Repo {
         opts: &UpdateOptions,
     ) -> Result<SubmoduleUpdate, Error> {
         update::update_submodule_on_branch(self, sub_path, opts)
+    }
+
+    /// 在当前分支更新独立仓库。无上游或游离 HEAD 时跳过。
+    pub fn update_workspace_root(&self, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
+        update::update_workspace_root(self, opts)
     }
 
     /// 同步子仓库的 URL 配置(git submodule sync)。

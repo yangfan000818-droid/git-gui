@@ -68,6 +68,407 @@ fn cleanup(dirs: &[&PathBuf]) {
 }
 
 #[test]
+fn workspace_discovery_stops_at_roots_and_accepts_worktree_files() {
+    let base = unique_dir("workspace-discovery");
+    assert!(gitcore::discover_project(&base)
+        .unwrap_err()
+        .to_string()
+        .contains("未找到 Git 仓库"));
+    let first = base.join("team").join("web");
+    std::fs::create_dir_all(&first).unwrap();
+    git(&first, &["init", "-q", "-b", "main"]);
+    git(&first, &["config", "user.email", "t@t"]);
+    git(&first, &["config", "user.name", "t"]);
+    write(&first, "f.txt", "base");
+    commit_all(&first, "base");
+    git(&first, &["init", "-q", "nested"]);
+    git(&base, &["init", "-q", "node_modules/ignored"]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&first, base.join("alias")).unwrap();
+    let single = gitcore::discover_project(&base).unwrap();
+    assert!(single.roots.is_empty());
+    assert_eq!(single.path, first);
+    let second = base.join("另一个工作树");
+    git(
+        &first,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+        ],
+    );
+    let project = gitcore::discover_project(&base).unwrap();
+    assert_eq!(project.path, base);
+    assert_eq!(project.roots.len(), 2);
+    assert_eq!(
+        project.roots[0].name,
+        Path::new("team").join("web").to_string_lossy()
+    );
+    assert_eq!(project.roots[1].path, second);
+    let (git_dir, common_dir) = Repo::open(&second).unwrap().git_directories().unwrap();
+    assert!(git_dir.join("HEAD").is_file());
+    assert_ne!(git_dir, common_dir);
+    assert_eq!(
+        common_dir.canonicalize().unwrap(),
+        first.join(".git").canonicalize().unwrap()
+    );
+    let src = first.join("src");
+    std::fs::create_dir(&src).unwrap();
+    assert_eq!(
+        gitcore::discover_project(&src)
+            .unwrap()
+            .path
+            .canonicalize()
+            .unwrap(),
+        first.canonicalize().unwrap()
+    );
+    assert!(gitcore::discover_project(&first).unwrap().roots.is_empty());
+    let opts = UpdateOptions::default();
+    assert!(matches!(
+        Repo::open(&first)
+            .unwrap()
+            .update_workspace_root(&opts)
+            .unwrap(),
+        gitcore::SubmoduleUpdate::SkippedNoUpstream
+    ));
+    assert!(matches!(
+        Repo::open(&second)
+            .unwrap()
+            .update_workspace_root(&opts)
+            .unwrap(),
+        gitcore::SubmoduleUpdate::SkippedDetached
+    ));
+    assert!(!base.join(".git").exists());
+    cleanup(&[&base]);
+}
+
+#[test]
+fn workspace_submodules_keep_nested_paths_and_independent_state() {
+    let base = unique_dir("workspace-modules");
+    let dep = init_repo("workspace-dep");
+    let module = init_repo("workspace-module");
+    write(&dep, "shared.txt", "original");
+    commit_all(&dep, "shared");
+    let add_submodule = |parent: &PathBuf, source: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                path,
+            ],
+        );
+        commit_all(parent, "link");
+    };
+    let nested = "shared 组件";
+    let rel = "submodules/api";
+    add_submodule(&module, &dep, nested);
+    for name in ["admin", "customer"] {
+        let root = base.join(name);
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "test"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        add_submodule(&root, &module, rel);
+    }
+    let project = gitcore::discover_project(&base).unwrap();
+    assert_eq!(project.roots.len(), 2);
+    let admin = &project.roots[0].path;
+    let customer = &project.roots[1].path;
+    git(
+        admin,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    write(&admin.join(rel).join(nested), "shared.txt", "modified");
+
+    let left = Repo::open(admin).unwrap();
+    let right = Repo::open(customer).unwrap();
+    let state = left.status().unwrap();
+    let api = &state.submodules[0];
+    assert_eq!(api.path, Path::new(rel));
+    let child = &api.snapshot.as_ref().unwrap().submodules[0];
+    assert_eq!(child.path, Path::new(nested));
+    assert_eq!(child.status, gitcore::SubmoduleStatus::Dirty);
+    assert_eq!(
+        child.snapshot.as_ref().unwrap().files[0].path,
+        Path::new("shared.txt")
+    );
+    let other = right
+        .status()
+        .unwrap()
+        .submodules
+        .remove(0)
+        .snapshot
+        .unwrap();
+    assert_eq!(
+        other.submodules[0].status,
+        gitcore::SubmoduleStatus::Uninitialized
+    );
+    assert!(other.submodules[0].snapshot.is_none());
+    let missing = Repo::open(customer.join(rel)).unwrap();
+    assert!(Repo::open(customer.join(rel).join(nested)).is_err());
+    assert!(missing
+        .update_submodule_on_branch(Path::new(nested), &UpdateOptions::default())
+        .is_err());
+    assert_eq!(
+        left.log_multi_root_topology(&Default::default())
+            .unwrap()
+            .roots
+            .len(),
+        3
+    );
+    assert_eq!(
+        right
+            .log_multi_root_topology(&Default::default())
+            .unwrap()
+            .roots
+            .len(),
+        2
+    );
+    cleanup(&[&base, &dep, &module]);
+}
+
+#[test]
+fn workspace_same_paths_and_shared_history_keep_their_own_targets() {
+    let base = unique_dir("workspace-pair");
+    let remote = bare_remote("workspace-origin");
+    let a = base.join("a");
+    let b = base.join("b");
+    for root in [&a, &b] {
+        std::fs::create_dir(root).unwrap();
+        git(root, &["clone", "-q", remote.to_str().unwrap(), "."]);
+        git(root, &["config", "user.email", "t@t"]);
+        git(root, &["config", "user.name", "t"]);
+        if root == &a {
+            write(root, "same.txt", "base");
+            commit_all(root, "common");
+            git(root, &["push", "-q", "-u", "origin", "main"]);
+        }
+    }
+    let project = gitcore::discover_project(&base).unwrap();
+    let roots = &project.roots;
+    let left = Repo::open(&roots[0].path).unwrap();
+    let right = Repo::open(&roots[1].path).unwrap();
+    write(&a, "same.txt", "left");
+    write(&b, "same.txt", "right");
+    left.stage(&[Path::new("same.txt")]).unwrap();
+    assert!(right.staged_diff().unwrap().is_empty());
+    left.commit(&gitcore::CommitOptions {
+        message: "only left".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(left.push().unwrap(), gitcore::PushOutcome::Success);
+    assert_eq!(
+        std::fs::read_to_string(b.join("same.txt")).unwrap(),
+        "right"
+    );
+    git(&b, &["branch", "only-right"]);
+    let filter = gitcore::LogOptions {
+        branch: Some("only-right".into()),
+        ..Default::default()
+    };
+    let filtered = gitcore::log_roots_topology(roots, &filter).unwrap();
+    assert_eq!(filtered.commits.len(), 1);
+    assert_eq!(filtered.commits[0].repo_index, 1);
+    let entries = gitcore::log_roots(roots, &filter).unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].repo_path, b.to_string_lossy());
+    let update = right
+        .update_workspace_root(&UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(update, gitcore::SubmoduleUpdate::StashConflict { repo_path, .. } if repo_path == b)
+    );
+    assert!(left.status().unwrap().conflicted.is_empty());
+    let graph = gitcore::log_roots_topology(roots, &Default::default()).unwrap();
+    assert_eq!(graph.roots.len(), 2);
+    for root in roots {
+        assert!(graph
+            .commits
+            .iter()
+            .any(|c| c.repo_label == root.name && c.entry.message == "common"));
+    }
+    cleanup(&[&base, &remote]);
+}
+
+#[test]
+fn workspace_single_history_uses_branch_tip_when_tag_has_same_name() {
+    let dir = init_repo("workspace-single-tag");
+    write(&dir, "v1", "before");
+    commit_all(&dir, "tagged");
+    git(&dir, &["tag", "v1"]);
+    write(&dir, "v1", "after");
+    commit_all(&dir, "branch tip");
+    git(&dir, &["branch", "v1"]);
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.branches().unwrap().iter().any(|b| b.name == "v1"));
+    let log = repo
+        .log_topology(&gitcore::LogOptions {
+            branch: Some("v1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(log.commits[0].entry.message, "branch tip");
+    let undo = repo.delete_branch("v1").unwrap();
+    repo.undo(&undo).unwrap();
+    assert_eq!(
+        git_out(&dir, &["rev-parse", "refs/heads/v1"]),
+        head_sha(&dir)
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn workspace_log_matches_only_local_branches_and_keeps_healthy_roots() {
+    let a = init_repo("workspace-docs-a");
+    write(&a, "docs", "base");
+    commit_all(&a, "shared");
+    let b = clone(&a, "workspace-docs-b");
+    let roots = [
+        gitcore::RepoConfig {
+            name: "a".into(),
+            path: a.clone(),
+        },
+        gitcore::RepoConfig {
+            name: "b".into(),
+            path: b.clone(),
+        },
+    ];
+    let page = gitcore::log_roots_topology(
+        &roots,
+        &gitcore::LogOptions {
+            skip: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.anchor.as_ref(), Some(&page.commits[0].entry.full_sha));
+    assert_eq!(page.anchor_repo_path.as_deref(), a.to_str());
+    assert_eq!(page.commits[0].repo_path, b.to_string_lossy());
+
+    // 两仓都有 docs 文件,只有 b 存在同名分支。a 的同名标签也不能命中。
+    git(&b, &["branch", "docs"]);
+    let filter = gitcore::LogOptions {
+        branch: Some("docs".into()),
+        ..Default::default()
+    };
+    for with_tag in [false, true] {
+        if with_tag {
+            git(&a, &["tag", "docs"]);
+        }
+        let graph = gitcore::log_roots_topology(&roots, &filter).unwrap();
+        assert_eq!(graph.commits.len(), 1);
+        assert_eq!(graph.commits[0].repo_index, 1);
+        assert!(graph.warnings.is_empty());
+        let list = gitcore::log_roots(&roots, &filter).unwrap();
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].repo_index, 1);
+        assert_eq!(list.roots[0].index, 1);
+    }
+    cleanup(&[&a]);
+    let graph = gitcore::log_roots_topology(&roots, &Default::default()).unwrap();
+    assert_eq!(graph.roots.len(), 1);
+    assert_eq!(graph.commits[0].repo_index, 1);
+    assert_eq!(graph.warnings.len(), 1);
+    let list = gitcore::log_roots(&roots, &Default::default()).unwrap();
+    assert_eq!(list.entries[0].repo_index, 1);
+    assert_eq!(list.warnings.len(), 1);
+    cleanup(&[&b]);
+    assert!(gitcore::log_roots_topology(&roots, &Default::default()).is_err());
+}
+
+#[test]
+fn workspace_push_checks_submodule_and_rejects_a_stale_target() {
+    let parent_remote = bare_remote("workspace-parent-origin");
+    let parent = clone(&parent_remote, "workspace-parent");
+    let child_remote = bare_remote("workspace-child-origin");
+    let child = clone(&child_remote, "workspace-child");
+    write(&child, "file", "base");
+    commit_all(&child, "initial");
+    git(&child, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child_remote.to_str().unwrap(),
+            "module",
+        ],
+    );
+    commit_all(&parent, "link");
+    git(&parent, &["push", "-q", "-u", "origin", "main"]);
+    let original = git_out(&parent_remote, &["rev-parse", "HEAD"]);
+    let module = parent.join("module");
+    git(&module, &["config", "user.name", "t"]);
+    git(&module, &["config", "user.email", "t@t"]);
+    git(&module, &["checkout", "-q", "--detach"]);
+    write(&module, "file", "unpublished");
+    commit_all(&module, "local only");
+    commit_all(&parent, "updated link");
+    let repo = Repo::open(&parent).unwrap();
+    assert_eq!(
+        Repo::open(&module).unwrap().push().unwrap(),
+        gitcore::PushOutcome::NoUpstream
+    );
+    assert!(repo.push().is_err());
+    assert!(repo
+        .push_streaming(false, &mut |_| {}, &CancelToken::default())
+        .is_err());
+    assert_eq!(git_out(&parent_remote, &["rev-parse", "HEAD"]), original);
+    git(&module, &["push", "-q", "origin", "HEAD:main"]);
+    assert_eq!(repo.push().unwrap(), gitcore::PushOutcome::Success);
+
+    write(&parent, "pending.txt", "parent");
+    git(&parent, &["add", "pending.txt"]);
+    git(&parent, &["submodule", "deinit", "--", "module"]);
+    assert!(Repo::open(&module).is_err());
+    assert_eq!(
+        git_out(&parent, &["diff", "--cached", "--name-only"]),
+        "pending.txt"
+    );
+    cleanup(&[&parent, &parent_remote, &child, &child_remote]);
+}
+
+#[test]
+fn workspace_update_resumes_existing_conflict_on_the_same_root() {
+    let (a, remote, b) = setup_conflict("workspace-merge");
+    let repo = Repo::open(&b).unwrap();
+    for _ in 0..2 {
+        let outcome = repo
+            .update_workspace_root(&UpdateOptions::default())
+            .unwrap();
+        assert!(
+            matches!(outcome, gitcore::SubmoduleUpdate::Conflicted { repo_path, files, .. }
+            if repo_path == b && files == [PathBuf::from("f.txt")])
+        );
+    }
+    assert!(Repo::open(&a)
+        .unwrap()
+        .status()
+        .unwrap()
+        .conflicted
+        .is_empty());
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
 fn clean_repo_reports_branch_and_not_dirty() {
     let dir = init_repo("clean");
     write(&dir, "a.txt", "hello");

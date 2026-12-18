@@ -54,8 +54,8 @@ pub(crate) fn push(repo: &Repo) -> Result<PushOutcome, Error> {
         return Ok(PushOutcome::NoUpstream);
     }
 
-    // 执行 push
-    let result = repo.git_checked(&["push"])?;
+    // 子模块可能未推送或没有上游。父仓只发布可从远端获取的子模块提交。
+    let result = repo.git_checked(&["push", "--recurse-submodules=check"])?;
     if result.success {
         return Ok(PushOutcome::Success);
     }
@@ -87,7 +87,7 @@ pub(crate) fn push_streaming(
         return Ok(PushOutcome::NoUpstream);
     }
 
-    let mut args = vec!["push", "--progress"];
+    let mut args = vec!["push", "--progress", "--recurse-submodules=check"];
     if force_with_lease {
         args.push("--force-with-lease");
     }

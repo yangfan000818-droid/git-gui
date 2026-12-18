@@ -64,6 +64,9 @@ pub struct RootMeta {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MergedGraphLog {
+    pub warnings: Vec<String>,
+    /// 共享同一提交的多个克隆需同时校验仓库路径和 SHA。
+    pub anchor_repo_path: Option<String>,
     /// 选中 root 列表(含各自 lane 段偏移),供前端 laneToRoot 映射。
     pub roots: Vec<RootMeta>,
     /// 合并图提交(全局 lane / edges);带 skip 时为 [skip, skip+max_count) 增量窗口。
@@ -109,14 +112,9 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
         args.push("--regexp-ignore-case");
     }
 
-    let branch_str;
-    if let Some(ref b) = opts.branch {
-        branch_str = b.clone();
-        args.push(&branch_str);
-    } else {
-        args.push("--all"); // 「全部分支」= 所有 ref(对标 WebStorm),否则只查 HEAD
-    }
-
+    let branch = opts.history_ref();
+    args.push(branch.as_deref().unwrap_or("--all"));
+    args.push("--");
     let output = repo.git(&args)?;
 
     let raw_commits: Vec<RawCommit> = output
@@ -374,7 +372,7 @@ pub(crate) struct RepoInput {
 /// 把多个 root 的仓内序列合并成一张**紧凑共享车道**图(对标 WebStorm 多 root)。
 ///
 /// 先按 %at 多路归并(只从各仓队首出,严格保持仓内拓扑),再在合并流上跑**一套**车道分配:
-/// 跨 root 的 full_sha 互不相同、parent 只引用同仓 → 车道天然按 root 分,但空槽跨 root 复用、
+/// 用 root + SHA 区分不同克隆或 worktree 的同一提交,空槽跨 root 复用、
 /// 紧凑排布(宽度 = 同时活跃车道数,而非各仓最大宽度之和,避免稀疏区留大空隙)。节点按
 /// repo_index 上色,每条 edge 记 `edge_roots`(该 edge 所在车道的 root)供前端逐边上色。
 /// 调用方需保证 `repos` 已按 repo_index 升序(主仓在前),且只含选中 root。
@@ -400,22 +398,24 @@ pub(crate) fn compute_multi_root_topology(repos: &[RepoInput]) -> MergedGraphLog
         let repo = &repos[*pos];
         let ri = repo.index;
 
-        let commit_lane = assign_lane(&mut lanes, &mut lane_root, &raw.full_sha, ri);
+        let sha = format!("{ri}:{}", raw.full_sha);
+        let parents: Vec<_> = raw.parents.iter().map(|p| format!("{ri}:{p}")).collect();
+        let commit_lane = assign_lane(&mut lanes, &mut lane_root, &sha, ri);
         let lanes_before = lanes.clone();
         let lane_root_before = lane_root.clone();
-        clear_duplicate_lanes_root(&mut lanes, &mut lane_root, &raw.full_sha, commit_lane);
-        if raw.parents.is_empty() {
+        clear_duplicate_lanes_root(&mut lanes, &mut lane_root, &sha, commit_lane);
+        if parents.is_empty() {
             lanes[commit_lane] = None;
             lane_root[commit_lane] = None;
         } else {
-            lanes[commit_lane] = Some(raw.parents[0].clone());
+            lanes[commit_lane] = Some(parents[0].clone());
             lane_root[commit_lane] = Some(ri);
-            for parent_sha in &raw.parents[1..] {
+            for parent_sha in &parents[1..] {
                 place_parent(&mut lanes, &mut lane_root, parent_sha, ri);
             }
         }
         let lanes_after = lanes.clone();
-        let edges = build_edges(&lanes_before, &lanes_after, commit_lane, &raw.parents);
+        let edges = build_edges(&lanes_before, &lanes_after, commit_lane, &parents);
         // 每条 edge 的 root:本 commit 自身车道归当前 root,其余 pass-through 车道归其原 owner。
         let edge_roots: Vec<usize> = edges
             .iter()
@@ -451,6 +451,8 @@ pub(crate) fn compute_multi_root_topology(repos: &[RepoInput]) -> MergedGraphLog
 
     // anchor/窗口切片由调用方(log_multi_root_topology)按 opts.skip 处理,这里恒返回全量。
     MergedGraphLog {
+        warnings: Vec::new(),
+        anchor_repo_path: None,
         roots,
         commits,
         anchor: None,

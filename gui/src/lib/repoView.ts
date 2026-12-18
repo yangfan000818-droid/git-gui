@@ -12,6 +12,7 @@ export const SUB_STATE_LABEL: Record<SubStatus, string> = {
   Dirty: "有改动",
   Detached: "游离 HEAD",
   Uninitialized: "未初始化",
+  Unavailable: "无法读取",
 };
 
 export const INTEGRATION_LABEL: Record<IntegrationKind, string> = {
@@ -49,6 +50,7 @@ export function buildRepoView(
   files: FileStatus[],
   conflicted: string[],
   integration: IntegrationKind,
+  parent: RepoView | null = null,
 ): RepoView {
   const unstaged = files
     .filter(
@@ -65,6 +67,8 @@ export function buildRepoView(
     path: repoPath,
     label,
     isMain,
+    parentPath: parent?.path ?? null,
+    depth: parent ? parent.depth + 1 : 0,
     subRelPath,
     subStatus,
     branch,

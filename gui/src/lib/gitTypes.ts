@@ -37,7 +37,16 @@ export interface FileStatus {
   state: FileState;
 }
 
-export type SubStatus = "Clean" | "Dirty" | "Detached" | "Uninitialized";
+export type SubStatus =
+  "Clean" | "Dirty" | "Detached" | "Uninitialized" | "Unavailable";
+
+export interface Submodule {
+  name: string;
+  path: string;
+  status: SubStatus;
+  snapshot: RepoStatus | null;
+  warning: string | null;
+}
 
 export interface RepoStatus {
   branch: string | null;
@@ -47,7 +56,7 @@ export interface RepoStatus {
   dirty: boolean;
   conflicted: string[];
   files: FileStatus[];
-  submodules: { name: string; path: string; status: SubStatus }[];
+  submodules: Submodule[];
   integration: IntegrationKind;
 }
 
@@ -60,6 +69,8 @@ export interface RepoView {
   path: string;
   label: string;
   isMain: boolean;
+  parentPath: string | null;
+  depth: number;
   subRelPath: string | null;
   subStatus: SubStatus | null;
   branch: string | null;
