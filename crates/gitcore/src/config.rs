@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// 仓库配置项。
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RepoConfig {
     pub name: String,
     pub path: PathBuf,

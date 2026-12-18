@@ -2,12 +2,14 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
+  import type { ConflictState } from "./gitTypes";
+  import {
+    updateTarget,
+    type BranchUpdate,
+    type UpdateTarget,
+  } from "./workspace";
 
   // ── 类型 ──
-  interface PendingConflicts {
-    files: string[];
-    autostash: StashRef | null;
-  }
   interface UpdateOptions {
     strategy: "Merge" | "Rebase";
     ignore_whitespace: boolean;
@@ -80,7 +82,7 @@
     onFinished,
   }: {
     path: string;
-    submodules: { name: string; path: string; status: string }[];
+    submodules: UpdateTarget[];
     title?: string;
     // 仅子仓模式:跳过主仓库更新,直接逐个在各自当前分支更新子仓库。
     subsOnly?: boolean;
@@ -93,9 +95,12 @@
     onFinished?: () => void;
   } = $props();
 
+  let targetLabel = $derived(
+    submodules.some((repo) => !repo.parentPath) ? "仓库" : "子仓库",
+  );
   // 仅子仓模式的范围提示:未初始化的将 init,其余 on-branch 更新。
   let subInitCount = $derived(
-    submodules.filter((s) => s.status === "Uninitialized").length,
+    submodules.filter((s) => s.subStatus === "Uninitialized").length,
   );
   let subUpdateCount = $derived(submodules.length - subInitCount);
 
@@ -136,21 +141,6 @@
   let resolvingSubIndex = $state<number | null>(null);
 
   // ── 子仓库更新状态(主仓库整合成功后,逐个在各自当前分支 pull) ──
-  // SubmoduleUpdate: 外部 tagged 枚举(同 UpdateOutcome)
-  type SubConflictData = {
-    repo_path: string;
-    files: string[];
-    autostash: StashRef | null;
-  };
-  type SubStashConflictData = { repo_path: string; files: string[] };
-  type SubmoduleUpdate =
-    | "UpToDate"
-    | "SyncedToRecorded"
-    | "SkippedNoUpstream"
-    | { Updated: { commits: number } }
-    | { Conflicted: SubConflictData }
-    | { StashConflict: SubStashConflictData };
-
   interface SubResult {
     label: string;
     status: "ok" | "warn" | "fail";
@@ -159,19 +149,8 @@
   let subResults = $state<SubResult[]>([]);
   let subCurrent = $state(""); // 正在更新的子仓库路径
 
-  function isSubConflicted(
-    r: SubmoduleUpdate,
-  ): r is { Conflicted: SubConflictData } {
-    return typeof r === "object" && "Conflicted" in r;
-  }
-  function isSubStashConflict(
-    r: SubmoduleUpdate,
-  ): r is { StashConflict: SubStashConflictData } {
-    return typeof r === "object" && "StashConflict" in r;
-  }
-
   // 把(非冲突的)SubmoduleUpdate 结果映射为展示(图标状态 + 文案)。
-  function describeSub(r: SubmoduleUpdate): {
+  function describeSub(r: BranchUpdate): {
     status: SubResult["status"];
     detail: string;
   } {
@@ -182,10 +161,14 @@
       return { status: "warn", detail: "冲突" }; // Conflicted/StashConflict 已在循环里拦截,兜底
     }
     switch (r) {
+      case "Initialized":
+        return { status: "ok", detail: "已初始化" };
       case "UpToDate":
         return { status: "ok", detail: "已是最新" };
       case "SyncedToRecorded":
         return { status: "ok", detail: "detached,已同步到记录提交" };
+      case "SkippedDetached":
+        return { status: "warn", detail: "跳过:游离 HEAD" };
       case "SkippedNoUpstream":
         return { status: "warn", detail: "跳过:无上游分支" };
     }
@@ -307,45 +290,25 @@
     phase = "submodules_updating";
     for (let i = start; i < submodules.length; i++) {
       const sub = submodules[i];
-      subCurrent = sub.path;
-      // 未初始化子仓:只做 init(无冲突可能),不走 on-branch 更新。
-      if (sub.status === "Uninitialized") {
-        try {
-          await invoke("repo_submodule_update", { path, subPath: sub.path });
-          subResults = [
-            ...subResults,
-            { label: sub.path, status: "ok", detail: "已初始化" },
-          ];
-        } catch (e) {
-          subResults = [
-            ...subResults,
-            { label: sub.path, status: "fail", detail: String(e) },
-          ];
-        }
-        continue;
-      }
+      subCurrent = sub.label;
       try {
-        const r = await invoke<SubmoduleUpdate>(
-          "repo_update_submodule_on_branch",
-          { path, subPath: sub.path, options: buildOptions() },
-        );
-        if (isSubConflicted(r) || isSubStashConflict(r)) {
-          // 暂停循环:该子仓冲突交独立窗口解决,conflict-done 后从 i+1 续跑。
+        const r = await updateTarget(sub, buildOptions());
+        if (typeof r === "object" && !("Updated" in r)) {
           subCurrent = "";
           resolvingSubIndex = i;
-          conflictPath = isSubConflicted(r)
-            ? r.Conflicted.repo_path
-            : (r as { StashConflict: SubStashConflictData }).StashConflict
-                .repo_path;
+          conflictPath =
+            "Conflicted" in r
+              ? r.Conflicted.repo_path
+              : r.StashConflict.repo_path;
           await enterConflict();
           return;
         }
         const { status, detail } = describeSub(r);
-        subResults = [...subResults, { label: sub.path, status, detail }];
+        subResults = [...subResults, { label: sub.label, status, detail }];
       } catch (e) {
         subResults = [
           ...subResults,
-          { label: sub.path, status: "fail", detail: String(e) },
+          { label: sub.label, status: "fail", detail: String(e) },
         ];
       }
     }
@@ -359,7 +322,7 @@
     const idx = resolvingSubIndex!;
     subResults = [
       ...subResults,
-      { label: submodules[idx].path, status, detail },
+      { label: submodules[idx].label, status, detail },
     ];
     resolvingSubIndex = null;
     conflictPath = "";
@@ -485,19 +448,21 @@
     }
     // 冲突窗口解决/放弃后回传,续跑本视图的状态机。
     conflictDoneUnlisten = await listen<{
+      path: string;
       action: "resolved" | "aborted";
     }>("conflict-done", (e) => {
+      if (e.payload.path !== conflictPath) return;
       void onConflictDone(e.payload.action);
     });
     // 仅子仓模式不动主仓库,跳过主仓库未完成整合的检测。
     if (!subsOnly) {
       try {
-        const pending = await invoke<PendingConflicts | null>(
-          "resume_conflicts",
-          { path },
-        );
-        if (pending && pending.files.length > 0) {
-          conflictPath = path; // 中断的整合是主仓库的
+        // stash 还原冲突没有 MERGE_HEAD,也需要先处理再推送。
+        const pending = await invoke<ConflictState>("repo_conflict_state", {
+          path,
+        });
+        if (pending.kind !== "None" || pending.files.length > 0) {
+          conflictPath = path;
           resolvingSubIndex = null;
           await enterConflict(); // 交独立窗口解决
           return;
@@ -579,11 +544,11 @@
         <p class="update-scope">
           {#if subInitCount > 0 && subUpdateCount > 0}
             将初始化 {subInitCount} 个、并把 {subUpdateCount}
-            个子仓库在各自当前分支上更新（留在原分支）。
+            个{targetLabel}在各自当前分支上更新（留在原分支）。
           {:else if subInitCount > 0}
             将初始化 {subInitCount} 个子仓库（拉到父仓库记录的提交）。
           {:else}
-            将把 {subUpdateCount} 个子仓库在各自当前分支上更新（留在原分支）。
+            将把 {subUpdateCount} 个{targetLabel}在各自当前分支上更新（留在原分支）。
           {/if}
         </p>
       {:else}
@@ -637,7 +602,9 @@
   <!-- ── submodules_updating: 逐个更新子仓库 ── -->
   {#if phase === "submodules_updating"}
     <div class="sub-updating">
-      <p class="sub-updating-title">正在更新子仓库（各自当前分支 pull）…</p>
+      <p class="sub-updating-title">
+        正在更新{targetLabel}（各自当前分支 pull）…
+      </p>
       <ul class="sub-progress-list">
         {#each subResults as r (r.label)}
           <li
@@ -702,12 +669,12 @@
           <pre class="update-error">{d.error}</pre>
         {/if}
       {:else}
-        <h3>子仓库更新完成</h3>
+        <h3>{targetLabel}更新完成</h3>
       {/if}
 
       {#if subResults.length > 0}
         <div class="sub-results">
-          <h4>子仓库更新</h4>
+          <h4>{targetLabel}更新</h4>
           <ul class="sub-result-list">
             {#each subResults as r (r.label)}
               <li
@@ -739,8 +706,8 @@
       <p class="cw-title">正在独立窗口中解决冲突…</p>
       <p class="cw-sub">
         {#if resolvingSubIndex !== null}
-          子仓库「{submodules[resolvingSubIndex].path}」—
-          解决后将继续更新剩余子仓库
+          {targetLabel}「{submodules[resolvingSubIndex].label}」—
+          解决后将继续更新剩余{targetLabel}
         {:else}
           解决或放弃后,本次更新会自动继续
         {/if}

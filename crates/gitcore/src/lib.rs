@@ -31,6 +31,7 @@ mod tags;
 mod topology;
 mod undo;
 mod update;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +46,10 @@ pub use diff3::{MergeRegion, RegionKind};
 pub use error::{Error, AUTH_CANCELLED_MARKER};
 pub use git::{set_process_env, CancelToken, Progress};
 pub use hunk::{DiffLine, FileDiff, Hunk, LineKind};
-pub use log::{BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog, MergedLogEntry};
+pub use log::{
+    log_roots, log_roots_topology, BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog,
+    MergedLogEntry,
+};
 pub use precommit::{PrecommitReport, PrecommitWarning, WarningKind};
 pub use push::{PushOutcome, PushPreview};
 pub use rebase::{RebaseAction, RebaseItem};
@@ -65,6 +69,7 @@ pub use update::{
     ConflictState, IntegrationKind, IntegrationStrategy, PendingConflicts, SubmoduleUpdate,
     UpdateOptions, UpdateOutcome,
 };
+pub use workspace::{discover_project, Project};
 
 /// 一个 git 工作区的句柄;所有操作相对它执行。
 #[derive(Debug, Clone)]
@@ -696,6 +701,11 @@ impl Repo {
         opts: &UpdateOptions,
     ) -> Result<SubmoduleUpdate, Error> {
         update::update_submodule_on_branch(self, sub_path, opts)
+    }
+
+    /// 在当前分支更新独立仓库。无上游或游离 HEAD 时跳过。
+    pub fn update_workspace_root(&self, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
+        update::update_workspace_root(self, opts)
     }
 
     /// 同步子仓库的 URL 配置(git submodule sync)。

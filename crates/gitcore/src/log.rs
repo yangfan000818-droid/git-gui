@@ -1,4 +1,4 @@
-use crate::{Error, Repo};
+use crate::{Error, Repo, RepoConfig};
 
 /// 一条提交记录。
 #[derive(Debug, Clone)]
@@ -252,69 +252,89 @@ fn log_with_ts(repo: &Repo, opts: &LogOptions) -> Result<Vec<(i64, LogEntry)>, E
     Ok(entries)
 }
 
-/// 合并主仓与各已初始化子仓的提交历史,按提交时间降序排列,每条带仓库标识。
-/// 子仓打开或日志读取失败时静默跳过该子仓,不影响其它仓库的展示。
-/// 返回 `[skip, skip+max_count)` 增量窗口(归并在全量上做,保证窗口切分点稳定)。
-pub(crate) fn log_merged(repo: &Repo, opts: &LogOptions) -> Result<MergedLog, Error> {
-    use crate::submodule::{list_submodules, SubmoduleStatus};
-
-    // 已初始化子仓(list_submodules 自身要 fork 一次 git,无法并行于后续抽取)。
-    let subs: Vec<_> = list_submodules(repo)?
-        .into_iter()
-        .filter(|s| s.status != SubmoduleStatus::Uninitialized)
-        .collect();
-
-    let main_path = repo.workdir().to_string_lossy().to_string();
-
-    // 主仓与各子仓的 log 各 fork 一次 git 且彼此独立 → 并行抽取,墙钟从串行 (1+N)×
-    // 降到 ~1×。子仓打开/读取失败静默跳过(返回空),不影响其它仓库。
-    #[allow(clippy::type_complexity)]
-    let (main_res, sub_rows): (
-        Result<Vec<(i64, LogEntry)>, Error>,
-        Vec<Vec<(i64, LogEntry)>>,
-    ) = std::thread::scope(|scope| {
-        let main_handle = scope.spawn(|| log_with_ts(repo, opts));
-        let sub_handles: Vec<_> = subs
-            .iter()
-            .map(|sub| {
-                let abs = repo.workdir().join(&sub.path);
-                scope.spawn(move || {
-                    Repo::open(&abs)
-                        .ok()
-                        .and_then(|r| log_with_ts(&r, opts).ok())
-                        .unwrap_or_default()
-                })
-            })
-            .collect();
-        let main = main_handle.join().unwrap_or_else(|_| Ok(Vec::new()));
-        let collected = sub_handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect();
-        (main, collected)
-    });
-
-    let mut rows: Vec<(i64, MergedLogEntry)> = Vec::new();
-    for (ts, entry) in main_res? {
-        rows.push((
-            ts,
-            MergedLogEntry {
-                entry,
-                repo_label: String::new(),
-                repo_path: main_path.clone(),
-            },
-        ));
+// 单仓项目的第一个 root 是主仓(空标签),工作区则全部为独立仓库。
+fn project_roots(repo: &Repo) -> Result<Vec<RepoConfig>, Error> {
+    let mut roots = vec![RepoConfig {
+        name: String::new(),
+        path: repo.workdir().to_owned(),
+    }];
+    fn append_children(
+        roots: &mut Vec<RepoConfig>,
+        parent: &std::path::Path,
+        children: Vec<crate::Submodule>,
+    ) {
+        for sub in children {
+            if let Some(snapshot) = sub.snapshot {
+                let path = parent.join(sub.path);
+                roots.push(RepoConfig {
+                    name: path
+                        .strip_prefix(&roots[0].path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    path: path.clone(),
+                });
+                append_children(roots, &path, snapshot.submodules);
+            }
+        }
     }
-    for (sub, entries) in subs.iter().zip(sub_rows) {
-        let label = sub.path.to_string_lossy().to_string();
-        let abs_str = repo.workdir().join(&sub.path).to_string_lossy().to_string();
+    append_children(&mut roots, repo.workdir(), repo.submodules()?);
+    Ok(roots)
+}
+
+// 按输入顺序归并。限制并发进程数,独立仓库可能只有部分包含所选分支。
+fn read_roots<T: Send>(
+    roots: &[RepoConfig],
+    opts: &LogOptions,
+    read: fn(&Repo, &LogOptions) -> Result<T, Error>,
+) -> Result<Vec<(usize, T)>, Error> {
+    const BATCH: usize = 8;
+    let mut results = Vec::new();
+    for (batch, chunk) in roots.chunks(BATCH).enumerate() {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|root| {
+                    scope.spawn(move || Repo::open(&root.path).and_then(|repo| read(&repo, opts)))
+                })
+                .collect();
+            for (i, handle) in handles.into_iter().enumerate() {
+                match handle
+                    .join()
+                    .map_err(|_| Error::Parse("读取提交历史失败".into()))?
+                {
+                    Ok(data) => results.push((batch * BATCH + i, data)),
+                    Err(e)
+                        if chunk[i].name.is_empty()
+                            || (!roots[0].name.is_empty() && opts.branch.is_none()) =>
+                    {
+                        return Err(e)
+                    }
+                    Err(_) => continue,
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(results)
+}
+
+pub(crate) fn log_merged(repo: &Repo, opts: &LogOptions) -> Result<MergedLog, Error> {
+    log_roots(&project_roots(repo)?, opts)
+}
+
+/// 按提交时间合并多个仓库的历史,保留每条提交的操作目标。
+pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, Error> {
+    let mut rows = Vec::new();
+    for (index, entries) in read_roots(roots, opts, log_with_ts)? {
+        let root = &roots[index];
         for (ts, entry) in entries {
             rows.push((
                 ts,
                 MergedLogEntry {
                     entry,
-                    repo_label: label.clone(),
-                    repo_path: abs_str.clone(),
+                    repo_label: root.name.clone(),
+                    repo_path: root.path.to_string_lossy().into_owned(),
                 },
             ));
         }
@@ -370,63 +390,31 @@ fn topo_log_raw(repo: &Repo, opts: &LogOptions) -> Result<String, Error> {
     repo.git(&args)
 }
 
-/// 多 root 合并拓扑图:主仓 + 各已初始化子仓,按 root 分段画 lane(对标 WebStorm 多 root Log)。
-/// **始终拉取全部已初始化仓**(焦点由前端灰显处理,后端不过滤)。
-/// 复用 `log_merged` 的并行 fork 骨架;子仓打开/读取失败静默跳过,不影响其它仓库。
 pub(crate) fn log_multi_root_topology(
     repo: &Repo,
     opts: &LogOptions,
 ) -> Result<crate::topology::MergedGraphLog, Error> {
-    use crate::submodule::{list_submodules, SubmoduleStatus};
+    log_roots_topology(&project_roots(repo)?, opts)
+}
+
+/// 一页多仓分支图。按输入位置分配颜色,筛选分支时也保持稳定。
+pub fn log_roots_topology(
+    roots: &[RepoConfig],
+    opts: &LogOptions,
+) -> Result<crate::topology::MergedGraphLog, Error> {
     use crate::topology::{compute_multi_root_topology, parse_topo_raw_with_ts, RepoInput};
 
-    // 已初始化子仓:repo_index 主仓=0,子仓按此顺序 1..N。
-    let subs: Vec<_> = list_submodules(repo)?
-        .into_iter()
-        .filter(|s| s.status != SubmoduleStatus::Uninitialized)
-        .collect();
-
-    let main_path = repo.workdir().to_string_lossy().to_string();
-
-    // 并行 fork:主仓 + 各子仓各取一次 topo raw(复用 log_merged 的 scope 骨架)。
-    let (main_raw, sub_raws): (Result<String, Error>, Vec<Option<String>>) =
-        std::thread::scope(|scope| {
-            let main_handle = scope.spawn(|| topo_log_raw(repo, opts));
-            let sub_handles: Vec<_> = subs
-                .iter()
-                .map(|sub| {
-                    let abs = repo.workdir().join(&sub.path);
-                    scope.spawn(move || {
-                        Repo::open(&abs)
-                            .ok()
-                            .and_then(|r| topo_log_raw(&r, opts).ok())
-                    })
-                })
-                .collect();
-            let main = main_handle.join().unwrap_or_else(|_| Ok(String::new()));
-            let collected = sub_handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(None))
-                .collect();
-            (main, collected)
-        });
-
-    // 组装 RepoInput(按 repo_index 升序:主仓 0,然后各子仓 1..N)。
-    let mut repos: Vec<RepoInput> = Vec::new();
-    repos.push(RepoInput {
-        index: 0,
-        label: "主仓".to_string(),
-        path: main_path,
-        commits: parse_topo_raw_with_ts(&main_raw?),
-    });
-    for (i, (sub, raw_opt)) in subs.iter().zip(sub_raws).enumerate() {
-        let Some(raw) = raw_opt else {
-            continue; // 子仓打开失败 → 跳过(不进 roots,前端 chip 不列它)
-        };
+    let mut repos = Vec::new();
+    for (index, raw) in read_roots(roots, opts, topo_log_raw)? {
+        let root = &roots[index];
         repos.push(RepoInput {
-            index: i + 1,
-            label: sub.path.to_string_lossy().to_string(),
-            path: repo.workdir().join(&sub.path).to_string_lossy().to_string(),
+            index,
+            label: if root.name.is_empty() {
+                "主仓".to_string()
+            } else {
+                root.name.clone()
+            },
+            path: root.path.to_string_lossy().into_owned(),
             commits: parse_topo_raw_with_ts(&raw),
         });
     }

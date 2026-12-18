@@ -363,7 +363,11 @@ impl Default for WatchState {
 }
 
 #[tauri::command]
-fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Result<(), String> {
+fn start_watch(
+    app: AppHandle,
+    paths: Vec<PathBuf>,
+    state: State<'_, WatchState>,
+) -> Result<(), String> {
     // 停掉旧的 watcher(释放即停)并重新开始监视。
     *state.watcher.lock().unwrap() = None;
 
@@ -479,6 +483,23 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     })
     .map_err(|e| e.to_string())?;
 
+    // 一个工作树不可访问时保留其它仓库的监听。
+    let mut errors = Vec::new();
+    for path in paths {
+        if let Err(e) = watch_root(&mut watcher, &path) {
+            errors.push(format!("{}：{e}", path.display()));
+        }
+    }
+
+    *state.watcher.lock().unwrap() = Some(watcher);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn watch_root(watcher: &mut RecommendedWatcher, path: &Path) -> Result<(), String> {
     // 监视工作目录。macOS/Linux 递归:FSEvents/inotify 下深层源码改动(编辑器保存
     // src/** 等)才能触发自动刷新,噪声由上面的目录名单过滤。Windows 维持非递归:
     // ReadDirectoryChangesW 递归监视大目录会灌满内核 buffer 丢事件,深层改动由
@@ -488,7 +509,7 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     #[cfg(not(target_os = "windows"))]
     let workdir_mode = RecursiveMode::Recursive;
     watcher
-        .watch(Path::new(&path), workdir_mode)
+        .watch(path, workdir_mode)
         .map_err(|e| e.to_string())?;
 
     // 监视 .git,但不递归整个 .git:其 objects/ 在 fetch/gc 时写入量极大,Windows 的
@@ -500,7 +521,7 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     //   - .git/modules(递归,若有子模块):子模块 git 目录在此,其 refs 变化需监视,
     //     否则子模块分支切换不会自动刷新。
     // (顶层 index/index.lock 仍会触发,由下游事件过滤兜底跳过。)
-    let git_dir = Path::new(&path).join(".git");
+    let git_dir = path.join(".git");
     if git_dir.is_dir() {
         watcher
             .watch(&git_dir, RecursiveMode::NonRecursive)
@@ -519,8 +540,16 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
         }
     }
 
-    *state.watcher.lock().unwrap() = Some(watcher);
     Ok(())
+}
+
+#[tauri::command]
+async fn discover_project(path: String) -> Result<gitcore::Project, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        gitcore::discover_project(Path::new(&path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ── Changes 视图命令 ──
@@ -857,6 +886,20 @@ async fn repo_submodule_update(path: String, sub_path: String) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         repo.submodule_update(Path::new(&sub_path))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_workspace_root(
+    path: String,
+    options: UpdateOptions,
+) -> Result<SubmoduleUpdate, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
+        repo.update_workspace_root(&options)
             .map_err(|e| e.to_string())
     })
     .await
@@ -1823,6 +1866,7 @@ async fn repo_log_topology(
 #[tauri::command]
 async fn repo_log_merged(
     path: String,
+    roots: Option<Vec<gitcore::RepoConfig>>,
     max_count: usize,
     skip: Option<usize>,
     branch: Option<String>,
@@ -1831,7 +1875,6 @@ async fn repo_log_merged(
 ) -> Result<gitcore::MergedLog, String> {
     // 主仓 + 各子仓串行 fork git(2+2N 次);同步 command 跑在主线程会冻结 UI,故 spawn_blocking。
     tauri::async_runtime::spawn_blocking(move || {
-        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let opts = gitcore::LogOptions {
             max_count,
             skip: skip.unwrap_or(0),
@@ -1839,7 +1882,11 @@ async fn repo_log_merged(
             author,
             grep,
         };
-        repo.log_merged(&opts).map_err(|e| e.to_string())
+        match roots {
+            Some(roots) => gitcore::log_roots(&roots, &opts),
+            None => Repo::open(path).and_then(|repo| repo.log_merged(&opts)),
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1849,6 +1896,7 @@ async fn repo_log_merged(
 #[tauri::command]
 async fn repo_log_merged_topology(
     path: String,
+    roots: Option<Vec<gitcore::RepoConfig>>,
     max_count: usize,
     skip: Option<usize>,
     branch: Option<String>,
@@ -1857,7 +1905,6 @@ async fn repo_log_merged_topology(
 ) -> Result<gitcore::MergedGraphLog, String> {
     // 主仓 + 各子仓并行 fork git;同步 command 跑主线程会冻结 UI,故 spawn_blocking。
     tauri::async_runtime::spawn_blocking(move || {
-        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let opts = gitcore::LogOptions {
             max_count,
             skip: skip.unwrap_or(0),
@@ -1865,8 +1912,11 @@ async fn repo_log_merged_topology(
             author,
             grep,
         };
-        repo.log_multi_root_topology(&opts)
-            .map_err(|e| e.to_string())
+        match roots {
+            Some(roots) => gitcore::log_roots_topology(&roots, &opts),
+            None => Repo::open(path).and_then(|repo| repo.log_multi_root_topology(&opts)),
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1967,6 +2017,8 @@ pub fn run() {
             remove_recent_project,
             get_settings,
             save_settings,
+            discover_project,
+            update_workspace_root,
             repo_status,
             repo_unstaged_diff,
             repo_staged_diff,

@@ -4,7 +4,7 @@
   import CloneDialog from "$lib/CloneDialog.svelte";
 
   interface Props {
-    onselect: (path: string) => void;
+    onselect: (path: string) => Promise<void>;
   }
 
   let { onselect }: Props = $props();
@@ -26,9 +26,7 @@
     loading = true;
     error = "";
     try {
-      // 验证路径是否为 git 仓库
-      await invoke("repo_status", { path });
-      onselect(path);
+      await onselect(path);
     } catch (e) {
       error = `无法打开项目: ${e}`;
     } finally {
@@ -40,7 +38,7 @@
     const result = await open({
       directory: true,
       multiple: false,
-      title: "选择 Git 仓库",
+      title: "选择 Git 仓库或工作区目录",
     });
     if (result) {
       await selectProject(result);
@@ -98,8 +96,8 @@
       class="path-input"
       type="text"
       bind:value={pathInput}
-      placeholder="或粘贴仓库路径，回车打开"
-      aria-label="仓库路径"
+      placeholder="粘贴仓库或工作区目录，回车打开"
+      aria-label="仓库或工作区路径"
       disabled={loading}
     />
     <button
@@ -143,7 +141,7 @@
   {:else}
     <div class="empty-state">
       <p>暂无最近打开的项目</p>
-      <p class="hint">点击上方"选择目录"按钮打开 Git 仓库</p>
+      <p class="hint">选择 Git 仓库或包含多个仓库的目录</p>
     </div>
   {/if}
 
@@ -152,7 +150,7 @@
       onClose={() => (showClone = false)}
       onCloned={(p) => {
         showClone = false;
-        onselect(p);
+        void selectProject(p);
       }}
     />
   {/if}

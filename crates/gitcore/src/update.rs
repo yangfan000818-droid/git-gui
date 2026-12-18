@@ -69,6 +69,8 @@ pub enum SubmoduleUpdate {
     SyncedToRecorded,
     /// 跳过:子仓当前分支没有 upstream,无拉取目标。
     SkippedNoUpstream,
+    /// 独立仓库处于游离 HEAD,保留当前检出。
+    SkippedDetached,
     /// pull 产生冲突,停下交前端进 ConflictView 解决;
     /// 携带子仓绝对路径(供 continue/abort 定位)+ 冲突文件 + 保留的 autostash。
     Conflicted {
@@ -478,22 +480,52 @@ fn update_submodules(repo: &Repo) -> Result<(), Error> {
 /// 不同于 `git submodule update --remote`(会 detach 到具体 commit):这里把子仓当独立仓库,
 /// 在其当前分支上 pull(复用 `execute_update` 的 fetch + 整合 + autostash)。
 /// detached 子仓没有分支可留,改为同步到父仓记录的 commit(对标 WebStorm);
-/// 无 upstream 的子仓跳过;冲突则回退,不留半合并状态。
+/// 无 upstream 的子仓跳过,遇到冲突交给冲突窗口。
 pub(crate) fn update_submodule_on_branch(
     main_repo: &Repo,
     sub_path: &std::path::Path,
     opts: &UpdateOptions,
 ) -> Result<SubmoduleUpdate, Error> {
     let abs = main_repo.workdir().join(sub_path);
-    let sub = Repo::open(&abs)?;
-
-    // detached HEAD → 无分支可更新;同步到父仓记录的 commit(对标 WebStorm)。
-    // git submodule update 是超级仓库命令,从主仓执行;子仓脏会失败 → 作为错误上抛。
-    let head = sub.git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if head.trim() == "HEAD" {
-        crate::submodule::update_submodule(main_repo, sub_path)?;
-        return Ok(SubmoduleUpdate::SyncedToRecorded);
+    if !abs.join(".git").try_exists()? {
+        return Err(Error::Precondition("子模块尚未初始化，请刷新仓库".into()));
     }
+    let sub = Repo::open(&abs)?;
+    match update_workspace_root(&sub, opts)? {
+        SubmoduleUpdate::SkippedDetached => {
+            crate::submodule::update_submodule(main_repo, sub_path)?;
+            Ok(SubmoduleUpdate::SyncedToRecorded)
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+/// 批量更新里的独立仓库。已暂停的操作交给冲突窗口,避免再次 fetch 或重复整合。
+pub(crate) fn update_workspace_root(
+    repo: &Repo,
+    opts: &UpdateOptions,
+) -> Result<SubmoduleUpdate, Error> {
+    let files = crate::conflict::conflicted_files(repo)?;
+    if in_progress(repo)?.is_some() {
+        return Ok(SubmoduleUpdate::Conflicted {
+            repo_path: repo.workdir().to_owned(),
+            files,
+            autostash: stash::find_autostash(repo)?,
+        });
+    }
+    if !files.is_empty() {
+        return Ok(SubmoduleUpdate::StashConflict {
+            repo_path: repo.workdir().to_owned(),
+            files,
+        });
+    }
+    if !repo.git_checked(&["symbolic-ref", "-q", "HEAD"])?.success {
+        return Ok(SubmoduleUpdate::SkippedDetached);
+    }
+    update_on_branch(repo, opts)
+}
+
+fn update_on_branch(sub: &Repo, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
     // 当前分支无 upstream → 无拉取目标,跳过。
     let has_upstream = sub
         .git_checked(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?
@@ -508,19 +540,19 @@ pub(crate) fn update_submodule_on_branch(
         ..opts.clone()
     };
     let cancel = CancelToken::default();
-    match execute_update(&sub, &sub_opts, &cancel)? {
+    match execute_update(sub, &sub_opts, &cancel)? {
         UpdateOutcome::AlreadyUpToDate => Ok(SubmoduleUpdate::UpToDate),
         UpdateOutcome::FastForwarded { commits } => Ok(SubmoduleUpdate::Updated { commits }),
         UpdateOutcome::Integrated { commits, .. } => Ok(SubmoduleUpdate::Updated { commits }),
         UpdateOutcome::Resolved => Ok(SubmoduleUpdate::Updated { commits: 0 }),
         // 冲突:停下,把子仓路径 + 冲突文件 + autostash 交回前端进 ConflictView 解决。
         UpdateOutcome::Conflicted { files, autostash } => Ok(SubmoduleUpdate::Conflicted {
-            repo_path: abs,
+            repo_path: sub.workdir().to_owned(),
             files,
             autostash,
         }),
         UpdateOutcome::StashRestoreConflict { files } => Ok(SubmoduleUpdate::StashConflict {
-            repo_path: abs,
+            repo_path: sub.workdir().to_owned(),
             files,
         }),
         // 子仓的子仓同步失败:本层已 recurse_submodules=false,不会走到;兜底当作已更新。

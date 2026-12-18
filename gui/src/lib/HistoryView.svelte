@@ -25,7 +25,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { ask, message } from "@tauri-apps/plugin-dialog";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
+  import type { WorkspaceRoot } from "./workspace";
   import DiffView from "$lib/DiffView.svelte";
   import RebaseTodoView from "$lib/RebaseTodoView.svelte";
   import ReflogView from "$lib/ReflogView.svelte";
@@ -157,18 +158,25 @@
   let {
     path,
     submodules = [],
+    roots = [],
+    activePath,
+    onSelectRoot,
     onFileHistory,
     onUndoable,
   }: {
     path: string;
-    submodules?: { path: string; name: string }[];
+    submodules?: WorkspaceRoot[];
+    roots?: WorkspaceRoot[];
+    activePath: string;
+    onSelectRoot: (path: string) => void;
     onFileHistory?: (filePath: string, repoPath: string) => void;
     // 危险操作完成后上抛撤销凭据(由 +page 出带「撤销」按钮的 toast)。
     onUndoable?: (repoPath: string, message: string, action: unknown) => void;
   } = $props();
 
   // 有子仓 → 提交历史合并主仓 + 各子仓(线性 + 仓库标识);无子仓 → 沿用单仓拓扑图。
-  let hasSub = $derived(submodules.length > 0);
+  let hasSub = $derived(roots.length > 0 || submodules.length > 0);
+  let cacheKey = $derived(roots.length ? JSON.stringify([path, roots]) : path);
 
   // ── 状态 ──
   let commits = $state<GraphCommit[]>([]);
@@ -257,7 +265,7 @@
   });
   onDestroy(() => {
     conflictDoneUnlisten?.();
-    saveSnapshot(path, submodules.length);
+    saveSnapshot(cacheKey, submodules.length);
   });
 
   // 把当前列表状态存入模块级缓存;空列表(加载失败/未完成)不缓存。
@@ -282,6 +290,12 @@
   }
 
   // ── 数据加载 ──
+  export function refreshHistory() {
+    if (loading || operationInProgress) return;
+    void loadBranches();
+    void load(false);
+  }
+
   async function load(resetScrollAfter = true) {
     loading = true;
     error = "";
@@ -289,6 +303,7 @@
       if (graphMode) {
         const res = await invoke<MergedGraphLog>("repo_log_merged_topology", {
           path,
+          roots: roots.length ? roots : null,
           maxCount,
           skip: 0,
           branch: selectedBranch || null,
@@ -302,6 +317,7 @@
       } else if (hasSub) {
         const res = await invoke<MergedLog>("repo_log_merged", {
           path,
+          roots: roots.length ? roots : null,
           maxCount,
           skip: 0,
           branch: selectedBranch || null,
@@ -333,12 +349,21 @@
 
   // 拉本地分支名填充下拉(切到 history tab 会重新挂载,故无需跨组件实时同步)。
   async function loadBranches() {
-    try {
-      const list = await invoke<BranchInfo[]>("repo_branches", { path });
-      branches = list.filter((b) => !b.is_remote).map((b) => b.name);
-    } catch {
-      branches = [];
+    const paths = roots.length ? roots.map((root) => root.path) : [path];
+    const names = new Set<string>();
+    for (let i = 0; i < paths.length; i += 8) {
+      const lists = await Promise.all(
+        paths
+          .slice(i, i + 8)
+          .map((path) =>
+            invoke<BranchInfo[]>("repo_branches", { path }).catch(() => []),
+          ),
+      );
+      for (const branch of lists.flat()) {
+        if (!branch.is_remote) names.add(branch.name);
+      }
     }
+    branches = [...names];
   }
 
   // 切换筛选分支:重置分页并立即重载(下拉是离散选择,无需 debounce)。
@@ -357,9 +382,11 @@
   );
   // 选中提交所属子仓的相对路径(主仓提交为空串),供详情头部标注操作目标仓库。
   let selectedRepoLabel = $derived(
-    selectedRepoPath && selectedRepoPath !== path
-      ? selectedRepoPath.slice(path.length).replace(/^\/+/, "")
-      : "",
+    roots.length
+      ? (roots.find((r) => r.path === selectedRepoPath)?.name ?? "")
+      : selectedRepoPath && selectedRepoPath !== path
+        ? selectedRepoPath.slice(path.length).replace(/^\/+/, "")
+        : "",
   );
 
   function onCommitScroll(e: Event) {
@@ -384,6 +411,7 @@
       if (graphMode) {
         const res = await invoke<MergedGraphLog>("repo_log_merged_topology", {
           path,
+          roots: roots.length ? roots : null,
           maxCount: PAGE,
           skip: loaded,
           branch: selectedBranch || null,
@@ -423,8 +451,12 @@
 
   // repoPath:该提交所属仓库的绝对路径(合并视图下可能是子仓);单仓视图传主仓 path。
   async function selectCommit(entry: LogEntry, repoPath: string) {
+    if (roots.length) onSelectRoot(repoPath);
     selectedCommit = entry;
     selectedRepoPath = repoPath;
+    const stillSelected = () =>
+      selectedRepoPath === repoPath &&
+      selectedCommit?.full_sha === entry.full_sha;
     detailLoading = true;
     detailError = "";
     commitMsg = "";
@@ -444,13 +476,14 @@
           sha: entry.full_sha,
         }),
       ]);
+      if (!stillSelected()) return;
       commitMsg = msg;
       commitDiffs = diffs;
       void loadSubmoduleRanges(repoPath, entry.full_sha, diffs);
     } catch (e) {
-      detailError = String(e);
+      if (stillSelected()) detailError = String(e);
     } finally {
-      detailLoading = false;
+      if (stillSelected()) detailLoading = false;
     }
   }
 
@@ -472,11 +505,13 @@
           oldSha: old,
           newSha,
         });
-        if (selectedCommit?.full_sha !== sha) return; // 已切换,丢弃
+        if (selectedRepoPath !== repoPath || selectedCommit?.full_sha !== sha)
+          return; // 已切换,丢弃
         submoduleRanges = { ...submoduleRanges, [f.path]: commits };
       } catch {
         // 子仓未拉取该区间或为回退:存空数组,表示"已尝试但无结果"(区别于尚在加载)
-        if (selectedCommit?.full_sha !== sha) return;
+        if (selectedRepoPath !== repoPath || selectedCommit?.full_sha !== sha)
+          return;
         submoduleRanges = { ...submoduleRanges, [f.path]: [] };
       }
     }
@@ -504,16 +539,17 @@
   // ── Cherry-pick / Revert 操作 ──
   async function doOperation(command: "repo_cherry_pick" | "repo_revert") {
     if (!selectedCommit || operationInProgress) return;
+    const targetPath = selectedRepoPath;
     operationInProgress = true;
     operationError = "";
     try {
       const outcome = await invoke<UpdateOutcome>(command, {
-        path: selectedRepoPath,
+        path: targetPath,
         sha: selectedCommit.full_sha,
       });
       if (outcomeVariant(outcome) === "Conflicted") {
         // 交独立冲突窗口解决;解决/放弃后经 conflict-done 事件刷新历史。
-        await invoke("open_conflict_window", { path: selectedRepoPath });
+        await invoke("open_conflict_window", { path: targetPath });
       } else {
         await load();
       }
@@ -527,6 +563,8 @@
   // ── 检出该提交(进入 detached HEAD) ──
   async function doCheckout() {
     if (!selectedCommit || operationInProgress) return;
+    const targetPath = selectedRepoPath;
+    const sha = selectedCommit.full_sha;
     if (
       !(await ask(
         `检出 ${selectedCommit.sha} 将进入 detached HEAD（游离头指针，不在任何分支上）。确定?`,
@@ -536,10 +574,9 @@
       return;
     operationInProgress = true;
     operationError = "";
-    const sha = selectedCommit.full_sha;
     try {
       await invoke("repo_checkout_commit", {
-        path: selectedRepoPath,
+        path: targetPath,
         sha,
       });
       await load();
@@ -553,7 +590,7 @@
           { title: "Smart Checkout" },
         ))
       ) {
-        await smartCheckoutCommit(sha);
+        await smartCheckoutCommit(targetPath, sha);
         return;
       }
       operationError = msg;
@@ -563,12 +600,12 @@
   }
 
   // smart checkout 提交:自动 stash → checkout → 贴回;贴回冲突时提示去改动列表解决。
-  async function smartCheckoutCommit(sha: string) {
+  async function smartCheckoutCommit(targetPath: string, sha: string) {
     operationInProgress = true;
     operationError = "";
     try {
       const r = await invoke<SwitchOutcome>("repo_checkout_commit_autostash", {
-        path: selectedRepoPath,
+        path: targetPath,
         sha,
       });
       if (typeof r === "object" && "StashConflict" in r) {
@@ -588,9 +625,12 @@
   // ── 重置到此(Reset Current Branch to Here) ──
   async function doReset() {
     if (!selectedCommit || operationInProgress) return;
+    const targetPath = selectedRepoPath;
+    const target = selectedCommit;
+    const mode = resetMode;
     // 硬重置会丢弃工作区改动,额外二次确认。
     if (
-      resetMode === "Hard" &&
+      mode === "Hard" &&
       !(await ask(
         `硬重置到 ${selectedCommit.sha}：将丢弃工作区与暂存区的所有未提交改动(不可恢复);分支位置可在完成后短暂撤销或经 reflog 找回。确定?`,
         { title: "硬重置", kind: "warning" },
@@ -601,15 +641,14 @@
     operationInProgress = true;
     operationError = "";
     try {
-      const target = selectedCommit.sha;
       const undo = await invoke("repo_reset", {
-        path: selectedRepoPath,
-        sha: selectedCommit.full_sha,
-        mode: resetMode,
+        path: targetPath,
+        sha: target.full_sha,
+        mode,
       });
       resetting = false;
       await load();
-      onUndoable?.(selectedRepoPath, `已重置到 ${target}`, undo);
+      onUndoable?.(targetPath, `已重置到 ${target.sha}`, undo);
     } catch (e) {
       operationError = String(e);
     } finally {
@@ -796,10 +835,16 @@
     focusedRoots = set.length === all.length ? null : set;
   }
 
-  // 初始化 / path 或 submodules 变化时重置并重载。
-  // 同时跟踪 submodules.length:openProject 会先设 status=null(path 同步更新)再异步 reload,
-  // 导致 HistoryView 先用 hasSub=false 调了单仓命令,父组件 reload 完成后 submodules 更新为
-  // 真实值但 $effect 不重跑——若新仓库有子仓,模板切到合并视图但 mergedRows 仍为空,列表就空了。
+  // 只在切换目标时收起旧详情。amend 锁定目标期间仍可浏览其它仓库的提交。
+  $effect(() => {
+    if (roots.length && untrack(() => selectedRepoPath) !== activePath) {
+      selectedCommit = null;
+      selectedRepoPath = activePath;
+      detailLoading = false;
+    }
+  });
+
+  // 初始化或子模块数量变化时重载。
   let prevPath = $state("");
   let prevSubLen = $state(0);
   $effect(() => {
@@ -812,11 +857,11 @@
       prevSubLen = subLen;
       if (pathChanged) {
         selectedCommit = null;
-        selectedRepoPath = path;
+        selectedRepoPath = activePath;
         commitMsg = "";
         commitDiffs = [];
         loadBranches();
-        const snap = historyCache.get(path);
+        const snap = historyCache.get(cacheKey);
         if (snap && snap.subLen === subLen) {
           // 命中快照:先渲染缓存列表 + 恢复滚动位置(0 等待),后台重验证。
           // 不清列表、不重置滚动;loading 仍置位,兼作 loadMore 重入守卫。
@@ -866,7 +911,13 @@
         <span class="list-title">提交历史 ({rowCount})</span>
         <button
           class="btn-load-more"
-          onclick={() => (showReflog = true)}
+          onclick={() => {
+            if (!selectedCommit) selectedRepoPath = activePath;
+            showReflog = true;
+          }}
+          disabled={!selectedCommit &&
+            !!roots.length &&
+            !roots.some((root) => root.path === activePath)}
           title="查看 HEAD 走过的历史(reflog),可从中恢复被变基/重置丢掉的状态"
           >Reflog</button
         >
@@ -951,7 +1002,7 @@
               >
                 <div class="mr-top">
                   {#if row.repo_label}
-                    <span class="repo-chip" title="子仓库 {row.repo_label}"
+                    <span class="repo-chip" title={row.repo_path}
                       >{row.repo_label}</span
                     >
                   {:else}
@@ -1081,9 +1132,7 @@
             {#if selectedRepoLabel}
               <div class="meta-row">
                 <span class="meta-label">仓库</span>
-                <span
-                  class="meta-repo"
-                  title="该提交属于子仓库,操作将作用于此子仓"
+                <span class="meta-repo" title={selectedRepoPath}
                   >{selectedRepoLabel}</span
                 >
               </div>
@@ -1561,11 +1610,16 @@
   .repo-toggle-row {
     display: flex;
     flex-wrap: wrap;
+    flex-shrink: 0;
+    max-height: 18vh;
+    overflow-y: auto;
     gap: 4px;
     padding: 0 8px 6px;
   }
   .repo-toggle {
     display: inline-flex;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     align-items: center;
     gap: 5px;
     font-size: 10px;
