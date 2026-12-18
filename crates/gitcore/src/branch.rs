@@ -24,7 +24,7 @@ pub struct BranchInfo {
 pub(crate) fn list_branches(repo: &Repo) -> Result<Vec<BranchInfo>, Error> {
     let output = repo.git(&[
         "for-each-ref",
-        "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track)%00%(HEAD)",
+        "--format=%(refname:strip=2)%00%(upstream:short)%00%(upstream:track)%00%(HEAD)",
         "refs/heads/",
     ])?;
 
@@ -263,7 +263,10 @@ pub(crate) fn delete_branch(repo: &Repo, name: &str) -> Result<crate::undo::Undo
     if current.trim() == name {
         return Err(Error::Precondition("不能删除当前分支".into()));
     }
-    let tip = repo.git(&["rev-parse", name])?.trim().to_string();
+    let tip = repo
+        .git(&["rev-parse", "--verify", &format!("refs/heads/{name}")])?
+        .trim()
+        .to_string();
     repo.git(&["branch", "-d", name])?;
     Ok(crate::undo::UndoAction::RestoreBranch {
         name: name.to_string(),

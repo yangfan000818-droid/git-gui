@@ -45,6 +45,19 @@ impl Default for LogOptions {
     }
 }
 
+impl LogOptions {
+    // 历史筛选器列出本地分支。显式引用和 -- 分隔符可避免匹配同名标签或路径。
+    pub(crate) fn history_ref(&self) -> Option<String> {
+        self.branch.as_deref().map(|name| {
+            if name == "HEAD" || name.starts_with("refs/") {
+                name.to_owned()
+            } else {
+                format!("refs/heads/{name}")
+            }
+        })
+    }
+}
+
 /// 把全量序列切成 `[skip, skip+max_count)` 增量窗口,返回 (窗口, anchor)。
 /// anchor = 第 skip-1 条(前端已持有的最后一条)的 full_sha,供前端校验增量拼接点:
 /// 不匹配说明两次请求间历史已变(新提交/rebase),前端应全量重载。skip=0(首页)无锚点。
@@ -177,6 +190,7 @@ pub(crate) fn submodule_commits(
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MergedLogEntry {
+    pub repo_index: usize,
     /// 提交本体。
     pub entry: LogEntry,
     /// 仓库标识:空串 = 主仓,否则为子仓相对主仓的路径(供 UI 标签展示)。
@@ -189,6 +203,8 @@ pub struct MergedLogEntry {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MergedLog {
+    pub roots: Vec<crate::RootMeta>,
+    pub warnings: Vec<String>,
     /// `[skip, skip+max_count)` 窗口内的提交。
     pub entries: Vec<MergedLogEntry>,
     /// 第 skip-1 条的 full_sha;skip=0 时为 None。
@@ -220,13 +236,8 @@ fn log_with_ts(repo: &Repo, opts: &LogOptions) -> Result<Vec<(i64, LogEntry)>, E
         args.push("--regexp-ignore-case");
     }
 
-    let branch_str;
-    if let Some(ref b) = opts.branch {
-        branch_str = b.clone();
-        args.push(&branch_str);
-    } else {
-        args.push("--all"); // 「全部分支」= 所有 ref(对标 WebStorm),否则只查 HEAD
-    }
+    args.push(opts.branch.as_deref().unwrap_or("--all"));
+    args.push("--");
 
     let output = repo.git(&args)?;
     let entries = output
@@ -282,39 +293,61 @@ fn project_roots(repo: &Repo) -> Result<Vec<RepoConfig>, Error> {
     Ok(roots)
 }
 
+struct RootLogs<T> {
+    data: Vec<(usize, T)>,
+    warnings: Vec<String>,
+}
+
 // 按输入顺序归并。限制并发进程数,独立仓库可能只有部分包含所选分支。
 fn read_roots<T: Send>(
     roots: &[RepoConfig],
     opts: &LogOptions,
     read: fn(&Repo, &LogOptions) -> Result<T, Error>,
-) -> Result<Vec<(usize, T)>, Error> {
+) -> Result<RootLogs<T>, Error> {
     const BATCH: usize = 8;
-    let mut results = Vec::new();
+    let mut results = RootLogs {
+        data: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut options = opts.clone();
+    options.branch = opts.history_ref();
+    let read_root = |root: &RepoConfig| -> Result<Option<T>, Error> {
+        let repo = Repo::open(&root.path)?;
+        let result = read(&repo, &options);
+        // 只有确实缺少分支时才静默跳过,其它错误在界面提示。
+        if let (Err(_), Some(reference)) = (&result, &options.branch) {
+            if repo
+                .git_checked(&["show-ref", "--verify", "--quiet", reference])?
+                .code
+                == Some(1)
+            {
+                return Ok(None);
+            }
+        }
+        result.map(Some)
+    };
     for (batch, chunk) in roots.chunks(BATCH).enumerate() {
         std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|root| {
-                    scope.spawn(move || Repo::open(&root.path).and_then(|repo| read(&repo, opts)))
-                })
+                .map(|root| scope.spawn(|| read_root(root)))
                 .collect();
             for (i, handle) in handles.into_iter().enumerate() {
                 match handle
                     .join()
                     .map_err(|_| Error::Parse("读取提交历史失败".into()))?
                 {
-                    Ok(data) => results.push((batch * BATCH + i, data)),
-                    Err(e)
-                        if chunk[i].name.is_empty()
-                            || (!roots[0].name.is_empty() && opts.branch.is_none()) =>
-                    {
-                        return Err(e)
-                    }
-                    Err(_) => continue,
+                    Ok(Some(data)) => results.data.push((batch * BATCH + i, data)),
+                    Ok(None) => continue,
+                    Err(e) if chunk[i].name.is_empty() => return Err(e),
+                    Err(e) => results.warnings.push(format!("{}：{e}", chunk[i].name)),
                 }
             }
             Ok(())
         })?;
+    }
+    if results.data.is_empty() && !results.warnings.is_empty() {
+        return Err(Error::Precondition(results.warnings.join("\n")));
     }
     Ok(results)
 }
@@ -326,12 +359,16 @@ pub(crate) fn log_merged(repo: &Repo, opts: &LogOptions) -> Result<MergedLog, Er
 /// 按提交时间合并多个仓库的历史,保留每条提交的操作目标。
 pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, Error> {
     let mut rows = Vec::new();
-    for (index, entries) in read_roots(roots, opts, log_with_ts)? {
+    let results = read_roots(roots, opts, log_with_ts)?;
+    let mut visible_roots = Vec::new();
+    for (index, entries) in results.data {
         let root = &roots[index];
+        visible_roots.push(root_meta(root, index));
         for (ts, entry) in entries {
             rows.push((
                 ts,
                 MergedLogEntry {
+                    repo_index: index,
                     entry,
                     repo_label: root.name.clone(),
                     repo_path: root.path.to_string_lossy().into_owned(),
@@ -344,7 +381,24 @@ pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, E
     rows.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
     let all: Vec<MergedLogEntry> = rows.into_iter().map(|(_, e)| e).collect();
     let (entries, anchor) = split_window(all, opts.skip, opts.max_count, |e| &e.entry.full_sha);
-    Ok(MergedLog { entries, anchor })
+    Ok(MergedLog {
+        entries,
+        anchor,
+        roots: visible_roots,
+        warnings: results.warnings,
+    })
+}
+
+fn root_meta(root: &RepoConfig, index: usize) -> crate::RootMeta {
+    crate::RootMeta {
+        index,
+        label: if root.name.is_empty() {
+            "主仓".into()
+        } else {
+            root.name.clone()
+        },
+        path: root.path.to_string_lossy().into_owned(),
+    }
 }
 
 /// 取单仓的拓扑序 raw log(带 parents `%P` + 相对日期 `%ar` + author 时间戳 `%at`),
@@ -377,15 +431,8 @@ fn topo_log_raw(repo: &Repo, opts: &LogOptions) -> Result<String, Error> {
         args.push("--regexp-ignore-case");
     }
 
-    let branch_str;
-    if let Some(ref b) = opts.branch {
-        branch_str = b.clone();
-        args.push(&branch_str);
-    } else {
-        // 「全部分支」= 所有 ref(对标 WebStorm);否则默认只查 HEAD,会漏 submodule
-        // 游离 HEAD 之外、分支上更新的提交。
-        args.push("--all");
-    }
+    args.push(opts.branch.as_deref().unwrap_or("--all"));
+    args.push("--");
 
     repo.git(&args)
 }
@@ -405,21 +452,24 @@ pub fn log_roots_topology(
     use crate::topology::{compute_multi_root_topology, parse_topo_raw_with_ts, RepoInput};
 
     let mut repos = Vec::new();
-    for (index, raw) in read_roots(roots, opts, topo_log_raw)? {
-        let root = &roots[index];
+    let results = read_roots(roots, opts, topo_log_raw)?;
+    for (index, raw) in results.data {
+        let root = root_meta(&roots[index], index);
         repos.push(RepoInput {
             index,
-            label: if root.name.is_empty() {
-                "主仓".to_string()
-            } else {
-                root.name.clone()
-            },
-            path: root.path.to_string_lossy().into_owned(),
+            label: root.label,
+            path: root.path,
             commits: parse_topo_raw_with_ts(&raw),
         });
     }
 
     let mut graph = compute_multi_root_topology(&repos);
+    graph.warnings = results.warnings;
+    graph.anchor_repo_path = opts
+        .skip
+        .checked_sub(1)
+        .and_then(|i| graph.commits.get(i))
+        .map(|c| c.repo_path.clone());
     let (window, anchor) = split_window(
         std::mem::take(&mut graph.commits),
         opts.skip,

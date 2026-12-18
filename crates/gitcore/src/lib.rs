@@ -78,13 +78,33 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// 绑定到一个已存在的 git 工作区。
+    /// 绑定到工作树根。子目录由 discover_project 解析,避免失效的子模块回退到父仓。
     pub fn open(workdir: impl Into<PathBuf>) -> Result<Self, Error> {
         let repo = Repo {
             workdir: workdir.into(),
         };
-        repo.git(&["rev-parse", "--git-dir"])?; // 验证确实是 git 仓库
+        if !repo.workdir.join(".git").try_exists()?
+            || !repo
+                .git(&["rev-parse", "--show-prefix"])?
+                .trim_end_matches(['\r', '\n'])
+                .is_empty()
+        {
+            return Err(Error::Precondition(format!(
+                "仓库根目录已失效，请刷新项目：{}",
+                repo.workdir.display()
+            )));
+        }
         Ok(repo)
+    }
+
+    /// 关联工作树独立保存 HEAD 等状态,与主工作树共享 refs 和 packed-refs。
+    pub fn git_directories(&self) -> Result<(PathBuf, PathBuf), Error> {
+        let output = self.git(&["rev-parse", "--git-dir", "--git-common-dir"])?;
+        let mut lines = output.lines();
+        let (Some(dir), Some(common)) = (lines.next(), lines.next()) else {
+            return Err(Error::Parse("无法定位工作树的 Git 目录".into()));
+        };
+        Ok((self.workdir.join(dir), self.workdir.join(common)))
     }
 
     /// 工作区根目录。

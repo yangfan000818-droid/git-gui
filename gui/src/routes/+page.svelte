@@ -2302,10 +2302,7 @@
         roots={workspaceRoots}
         activePath={path}
         onSelectRoot={selectRoot}
-        submodules={submodules.map((repo) => ({
-          name: repo.label,
-          path: repo.path,
-        }))}
+        {submodules}
         onFileHistory={(filePath, repoPath) => {
           fileHistoryPath = filePath;
           fileHistoryRepoPath = repoPath;

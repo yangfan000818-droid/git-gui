@@ -521,21 +521,26 @@ fn watch_root(watcher: &mut RecommendedWatcher, path: &Path) -> Result<(), Strin
     //   - .git/modules(递归,若有子模块):子模块 git 目录在此,其 refs 变化需监视,
     //     否则子模块分支切换不会自动刷新。
     // (顶层 index/index.lock 仍会触发,由下游事件过滤兜底跳过。)
-    let git_dir = path.join(".git");
-    if git_dir.is_dir() {
+    let marker = path.join(".git");
+    let (git_dir, common_dir) = if marker.is_file() {
+        Repo::open(path)
+            .and_then(|repo| repo.git_directories())
+            .map_err(|e| e.to_string())?
+    } else {
+        (marker.clone(), marker)
+    };
+    if git_dir != common_dir {
         watcher
             .watch(&git_dir, RecursiveMode::NonRecursive)
             .map_err(|e| e.to_string())?;
-        let refs_dir = git_dir.join("refs");
-        if refs_dir.is_dir() {
+    }
+    watcher
+        .watch(&common_dir, RecursiveMode::NonRecursive)
+        .map_err(|e| e.to_string())?;
+    for dir in [common_dir.join("refs"), git_dir.join("modules")] {
+        if dir.is_dir() {
             watcher
-                .watch(&refs_dir, RecursiveMode::Recursive)
-                .map_err(|e| e.to_string())?;
-        }
-        let modules_dir = git_dir.join("modules");
-        if modules_dir.is_dir() {
-            watcher
-                .watch(&modules_dir, RecursiveMode::Recursive)
+                .watch(&dir, RecursiveMode::Recursive)
                 .map_err(|e| e.to_string())?;
         }
     }

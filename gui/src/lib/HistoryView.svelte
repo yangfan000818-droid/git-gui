@@ -26,6 +26,7 @@
   import { ask, message } from "@tauri-apps/plugin-dialog";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, onDestroy, untrack } from "svelte";
+  import type { RepoView } from "./gitTypes";
   import type { WorkspaceRoot } from "./workspace";
   import DiffView from "$lib/DiffView.svelte";
   import RebaseTodoView from "$lib/RebaseTodoView.svelte";
@@ -51,6 +52,7 @@
   // 合并视图(主仓 + 各子仓)中的一条提交,带仓库标识。
   interface MergedLogEntry {
     entry: LogEntry;
+    repo_index: number;
     repo_label: string; // "" = 主仓,否则子仓相对路径
     repo_path: string; // 该提交所属仓库的绝对路径(操作定位用)
   }
@@ -73,6 +75,8 @@
   interface MergedGraphLog {
     roots: RootMeta[];
     commits: MergedGraphCommit[];
+    warnings: string[];
+    anchor_repo_path: string | null;
     // 增量窗口拼接锚点:skip>0 时为第 skip-1 条(前端已持有的最后一条)的 full_sha。
     anchor: string | null;
   }
@@ -82,6 +86,8 @@
   }
   interface MergedLog {
     entries: MergedLogEntry[];
+    roots: RootMeta[];
+    warnings: string[];
     anchor: string | null;
   }
   // 统一绘制视图模型:单仓 GraphCommit 与多仓 MergedGraphCommit 各自 map 成此扁平结构,
@@ -165,7 +171,7 @@
     onUndoable,
   }: {
     path: string;
-    submodules?: WorkspaceRoot[];
+    submodules?: RepoView[];
     roots?: WorkspaceRoot[];
     activePath: string;
     onSelectRoot: (path: string) => void;
@@ -181,13 +187,60 @@
   // ── 状态 ──
   let commits = $state<GraphCommit[]>([]);
   let mergedRows = $state<MergedLogEntry[]>([]);
-  // 多仓图态:合并拓扑提交 + 首载缓存的全部 roots(渲染 chip,权威 repo_index)。
+  // 当前分支下可用的仓库和子模块,按后端给出的 index 上色。
   let mergedGraph = $state<MergedGraphCommit[]>([]);
   let allRoots = $state<RootMeta[]>([]);
+  let rootPicker: HTMLDetailsElement | undefined = $state();
+  let rootWarnings = $state<string[]>([]);
+  let rootOptions = $derived.by(() => {
+    const modules = new Map(submodules.map((sub) => [sub.path, sub]));
+    const depths = new Map<string, number>();
+    return allRoots.map((root) => {
+      const sub = modules.get(root.path);
+      const parentDepth = sub?.parentPath
+        ? depths.get(sub.parentPath)
+        : undefined;
+      // 筛选后父仓可能缺席,此时保留完整标签区分同名子模块。
+      const depth = parentDepth === undefined ? 0 : parentDepth + 1;
+      depths.set(root.path, depth);
+      return {
+        ...root,
+        depth,
+        name: depth && sub?.subRelPath ? sub.subRelPath : root.label,
+      };
+    });
+  });
   // 聚焦集:null=全部聚焦(全亮);非空=仅这些 repo_index 聚焦,其余灰显(仍在位、可选中)。
   let focusedRoots = $state<number[] | null>(null);
   function isFocused(repoIndex: number): boolean {
     return focusedRoots === null || focusedRoots.includes(repoIndex);
+  }
+  function rootsChanged(next: RootMeta[]) {
+    return (
+      next.length !== allRoots.length ||
+      next.some(
+        (r, i) => r.path !== allRoots[i].path || r.index !== allRoots[i].index,
+      )
+    );
+  }
+
+  function applyRoots(result: MergedGraphLog | MergedLog) {
+    if (rootsChanged(result.roots)) focusedRoots = null;
+    allRoots = result.roots;
+    rootWarnings = result.warnings;
+  }
+
+  function closeOutsidePicker(event: Event) {
+    if (rootPicker?.open && !event.composedPath().includes(rootPicker)) {
+      rootPicker.open = false;
+    }
+  }
+
+  function closePickerOnEscape(event: KeyboardEvent) {
+    if (event.key === "Escape" && rootPicker?.open) {
+      rootPicker.open = false;
+      rootPicker.querySelector("summary")?.focus();
+    }
   }
   // 当前选中提交所属仓库的绝对路径(主仓或某子仓),详情与操作据此定位仓库。
   let selectedRepoPath = $state("");
@@ -264,6 +317,7 @@
     });
   });
   onDestroy(() => {
+    clearTimeout(filterTimeout);
     conflictDoneUnlisten?.();
     saveSnapshot(cacheKey, submodules.length);
   });
@@ -296,7 +350,9 @@
     void load(false);
   }
 
+  let loadVersion = 0;
   async function load(resetScrollAfter = true) {
+    const version = ++loadVersion;
     loading = true;
     error = "";
     try {
@@ -310,9 +366,9 @@
           author: authorFilter || null,
           grep: grepFilter || null,
         });
+        if (version !== loadVersion) return;
         mergedGraph = res.commits;
-        // 始终拉取全部仓,首载捕获完整 root 列表(权威 repo_index)供 chip 渲染。
-        allRoots = res.roots;
+        applyRoots(res);
         hasMore = res.commits.length >= maxCount;
       } else if (hasSub) {
         const res = await invoke<MergedLog>("repo_log_merged", {
@@ -324,7 +380,9 @@
           author: authorFilter || null,
           grep: grepFilter || null,
         });
+        if (version !== loadVersion) return;
         mergedRows = res.entries;
+        applyRoots(res);
         hasMore = res.entries.length >= maxCount;
       } else {
         const res = await invoke<GraphLog>("repo_log_topology", {
@@ -335,15 +393,18 @@
           author: authorFilter || null,
           grep: grepFilter || null,
         });
+        if (version !== loadVersion) return;
         commits = res.commits;
+        rootWarnings = [];
         hasMore = res.commits.length >= maxCount;
       }
     } catch (e) {
-      error = String(e);
+      if (version === loadVersion) error = String(e);
     } finally {
-      loading = false;
-      // 新加载/切换仓库/筛选变更后重置滚动位置;loadMore(追加)时不重置——否则把用户弹回顶部
-      if (resetScrollAfter) resetScroll();
+      if (version === loadVersion) {
+        loading = false;
+        if (resetScrollAfter) resetScroll();
+      }
     }
   }
 
@@ -406,6 +467,7 @@
     if (loading || filtering || !hasMore) return;
     const loaded = graphMode ? mergedGraph.length : commits.length;
     if (loaded === 0) return;
+    const version = ++loadVersion;
     loading = true;
     try {
       if (graphMode) {
@@ -418,10 +480,17 @@
           author: null,
           grep: null,
         });
-        if (res.anchor !== mergedGraph[loaded - 1].entry.full_sha) {
+        if (version !== loadVersion) return;
+        const last = mergedGraph[loaded - 1];
+        if (
+          res.anchor !== last.entry.full_sha ||
+          res.anchor_repo_path !== last.repo_path ||
+          rootsChanged(res.roots)
+        ) {
           await load(false);
           return;
         }
+        rootWarnings = res.warnings;
         mergedGraph = [...mergedGraph, ...res.commits];
         if (res.commits.length < PAGE) hasMore = false;
         maxCount = mergedGraph.length;
@@ -434,6 +503,7 @@
           author: null,
           grep: null,
         });
+        if (version !== loadVersion) return;
         if (res.anchor !== commits[loaded - 1].entry.full_sha) {
           await load(false);
           return;
@@ -443,9 +513,9 @@
         maxCount = commits.length;
       }
     } catch (e) {
-      error = String(e);
+      if (version === loadVersion) error = String(e);
     } finally {
-      loading = false;
+      if (version === loadVersion) loading = false;
     }
   }
 
@@ -826,13 +896,13 @@
     }, 300) as unknown as number;
   }
 
-  // 仓库 toggle:纯前端聚焦开关 —— 关掉某仓 → 它灰显(仍在位、可选中),不重载、不清选中。
+  // 聚焦只改变显示,保留选中提交和滚动位置。
   function toggleRoot(idx: number) {
     const all = allRoots.map((r) => r.index);
     let set = focusedRoots === null ? all.slice() : focusedRoots.slice();
     set = set.includes(idx) ? set.filter((i) => i !== idx) : [...set, idx];
     // 全部都在焦点 → 归一为 null(全亮);否则保留集合(含空集 = 全灰)。
-    focusedRoots = set.length === all.length ? null : set;
+    focusedRoots = all.every((index) => set.includes(index)) ? null : set;
   }
 
   // 只在切换目标时收起旧详情。amend 锁定目标期间仍可浏览其它仓库的提交。
@@ -899,9 +969,17 @@
   });
 </script>
 
+<svelte:window
+  onpointerdown={closeOutsidePicker}
+  onfocusin={closeOutsidePicker}
+  onkeydown={closePickerOnEscape}
+/>
+
 <div class="history">
   {#if error}
     <pre class="error">{error}</pre>
+  {:else if rootWarnings.length}
+    <pre class="error" role="status">{rootWarnings.join("\n")}</pre>
   {/if}
 
   <div class="split">
@@ -909,6 +987,60 @@
     <aside class="commit-list">
       <div class="list-header">
         <span class="list-title">提交历史 ({rowCount})</span>
+        {#if hasSub && allRoots.length > 1}
+          <details class="root-picker" bind:this={rootPicker}>
+            <summary
+              class:partial={focusedRoots !== null}
+              title="选择要高亮的仓库和子模块"
+            >
+              <span class="root-colors" aria-hidden="true">
+                {#each allRoots.slice(0, 10) as root (root.index)}
+                  <span
+                    class="dot"
+                    class:off={!isFocused(root.index)}
+                    style:background={rootColor(root.index)}
+                  ></span>
+                {/each}
+              </span>
+              仓库聚焦 {focusedRoots?.length ??
+                allRoots.length}/{allRoots.length}
+            </summary>
+            <div class="root-menu">
+              <div class="root-toolbar">
+                高亮仓库和子模块
+                <button
+                  disabled={focusedRoots === null}
+                  onclick={() => (focusedRoots = null)}>全部高亮</button
+                >
+              </div>
+              <div class="root-options">
+                {#each rootOptions as root (root.index)}
+                  <div
+                    class="root-option"
+                    class:child={root.depth > 0}
+                    style:--depth={root.depth}
+                  >
+                    <label title={root.path}>
+                      <input
+                        type="checkbox"
+                        aria-label={root.label}
+                        checked={isFocused(root.index)}
+                        onchange={() => toggleRoot(root.index)}
+                      />
+                      <span class="dot" style:background={rootColor(root.index)}
+                      ></span>
+                      <span class="root-name">{root.name}</span>
+                    </label>
+                    <button
+                      aria-label={"仅高亮 " + root.label}
+                      onclick={() => (focusedRoots = [root.index])}>仅此</button
+                    >
+                  </div>
+                {/each}
+              </div>
+            </div>
+          </details>
+        {/if}
         <button
           class="btn-load-more"
           onclick={() => {
@@ -955,23 +1087,6 @@
         />
       </div>
 
-      <!-- 仓库 toggle:多仓且 >1 root 时显示,点击聚焦/灰显某 root(不隐藏) -->
-      {#if hasSub && allRoots.length > 1}
-        <div class="repo-toggle-row">
-          {#each allRoots as r (r.index)}
-            <button
-              class="repo-toggle"
-              class:off={!isFocused(r.index)}
-              onclick={() => toggleRoot(r.index)}
-              title={r.path}
-            >
-              <span class="dot" style="background:{rootColor(r.index)}"></span>
-              {r.label || "主仓"}
-            </button>
-          {/each}
-        </div>
-      {/if}
-
       {#if rowCount === 0 && !loading}
         <p class="muted">无提交记录</p>
       {:else if hasSub && filtering}
@@ -990,6 +1105,7 @@
               {@const entry = row.entry}
               <div
                 class="merged-row"
+                class:dimmed={!isFocused(row.repo_index)}
                 class:selected={selectedCommit?.full_sha === entry.full_sha &&
                   selectedRepoPath === row.repo_path}
                 role="button"
@@ -1407,6 +1523,8 @@
     overflow: hidden;
   }
   .error {
+    max-height: 15vh;
+    overflow: auto;
     background: rgba(247, 120, 139, 0.12);
     border-bottom: 1px solid rgba(247, 120, 139, 0.25);
     padding: 8px 14px;
@@ -1432,6 +1550,8 @@
     flex-direction: column;
   }
   .list-header {
+    position: relative;
+    gap: 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1440,6 +1560,7 @@
     flex-shrink: 0;
   }
   .list-title {
+    margin-right: auto;
     font-size: 12px;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -1472,6 +1593,7 @@
   }
   .filter-input {
     flex: 1;
+    min-width: 0;
     background: var(--bg-surface);
     border: 1px solid var(--bg-hover);
     border-radius: 4px;
@@ -1541,11 +1663,11 @@
     background: rgba(88, 166, 255, 0.15);
   }
   /* 多仓聚焦:未聚焦仓的提交行灰显(仍在位、可点选);选中/hover 时恢复清晰。 */
-  .log-row.dimmed {
+  .dimmed {
     opacity: 0.4;
   }
-  .log-row.dimmed:hover,
-  .log-row.dimmed.selected {
+  .dimmed:hover,
+  .dimmed.selected {
     opacity: 1;
   }
   .log-top {
@@ -1606,39 +1728,134 @@
     color: var(--accent-cyan);
   }
 
-  /* ── 仓库 toggle chip 组(多仓图态切换 root 显示) ── */
-  .repo-toggle-row {
+  /* 聚焦菜单浮在列表上方,展开时也保留图的位置。 */
+  .root-picker summary {
     display: flex;
-    flex-wrap: wrap;
-    flex-shrink: 0;
-    max-height: 18vh;
-    overflow-y: auto;
-    gap: 4px;
-    padding: 0 8px 6px;
-  }
-  .repo-toggle {
-    display: inline-flex;
-    max-width: 100%;
-    overflow-wrap: anywhere;
     align-items: center;
-    gap: 5px;
-    font-size: 10px;
-    padding: 2px 8px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-    background: var(--bg-surface);
+    gap: 7px;
+    list-style: none;
+    white-space: nowrap;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
     color: var(--text-primary);
+    background: var(--bg-surface);
+    padding: 3px 9px;
+    border: 1px solid var(--border-default);
+    border-radius: 4px;
     cursor: pointer;
   }
-  .repo-toggle.off {
-    opacity: 0.4;
+  .root-picker summary::-webkit-details-marker {
+    display: none;
   }
-  .repo-toggle .dot {
+  :global(body[data-theme="transparent"]) .root-picker summary {
+    background: var(--bg-elevated);
+  }
+  .root-picker summary::after {
+    content: "";
+    width: 5px;
+    height: 5px;
+    margin: 0 1px 3px 2px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+  }
+  .root-picker[open] summary::after {
+    transform: translateY(3px) rotate(225deg);
+  }
+  .root-picker[open] summary,
+  .root-picker summary:hover,
+  .root-picker summary.partial {
+    border-color: var(--accent-cyan);
+  }
+  .root-colors {
+    display: flex;
+    gap: 2px;
+  }
+  .dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    display: inline-block;
     flex-shrink: 0;
+  }
+  .root-colors .dot {
+    width: 6px;
+    height: 6px;
+  }
+  .dot.off {
+    opacity: 0.22;
+  }
+  .root-menu {
+    position: absolute;
+    z-index: 5;
+    top: calc(100% - 3px);
+    inset-inline: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    font-size: 12px;
+  }
+  .root-toolbar,
+  .root-option,
+  .root-option label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .root-toolbar {
+    justify-content: space-between;
+    color: var(--text-secondary);
+    padding: 6px 10px 6px 13px;
+    border-bottom: 1px solid var(--border-default);
+  }
+  .root-menu button {
+    background: transparent;
+    border: none;
+    padding: 3px 6px;
+    color: var(--accent-cyan);
+    cursor: pointer;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .root-menu button:disabled {
+    cursor: default;
+    color: var(--text-muted);
+  }
+  .root-options {
+    max-height: 50vh;
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .root-option {
+    padding: 0 6px 0 calc(9px + min(var(--depth), 5) * 18px);
+    border-radius: 4px;
+    color: var(--text-primary);
+  }
+  .root-option.child {
+    color: var(--text-secondary);
+  }
+  .root-option:hover,
+  .root-option:focus-within {
+    background: var(--bg-hover);
+  }
+  .root-option label {
+    flex: 1;
+    min-width: 0;
+    min-height: 29px;
+    cursor: pointer;
+  }
+  .root-option input {
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--accent-cyan);
+  }
+  .root-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .root-option:not(:hover, :focus-within) button {
+    opacity: 0;
   }
 
   /* ── 合并视图:两行布局(主行 chip+sha+msg / 副行 作者·日期) ── */

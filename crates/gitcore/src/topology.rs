@@ -64,6 +64,9 @@ pub struct RootMeta {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MergedGraphLog {
+    pub warnings: Vec<String>,
+    /// 共享同一提交的多个克隆需同时校验仓库路径和 SHA。
+    pub anchor_repo_path: Option<String>,
     /// 选中 root 列表(含各自 lane 段偏移),供前端 laneToRoot 映射。
     pub roots: Vec<RootMeta>,
     /// 合并图提交(全局 lane / edges);带 skip 时为 [skip, skip+max_count) 增量窗口。
@@ -109,14 +112,9 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
         args.push("--regexp-ignore-case");
     }
 
-    let branch_str;
-    if let Some(ref b) = opts.branch {
-        branch_str = b.clone();
-        args.push(&branch_str);
-    } else {
-        args.push("--all"); // 「全部分支」= 所有 ref(对标 WebStorm),否则只查 HEAD
-    }
-
+    let branch = opts.history_ref();
+    args.push(branch.as_deref().unwrap_or("--all"));
+    args.push("--");
     let output = repo.git(&args)?;
 
     let raw_commits: Vec<RawCommit> = output
@@ -453,6 +451,8 @@ pub(crate) fn compute_multi_root_topology(repos: &[RepoInput]) -> MergedGraphLog
 
     // anchor/窗口切片由调用方(log_multi_root_topology)按 opts.skip 处理,这里恒返回全量。
     MergedGraphLog {
+        warnings: Vec::new(),
+        anchor_repo_path: None,
         roots,
         commits,
         anchor: None,
