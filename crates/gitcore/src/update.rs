@@ -200,65 +200,69 @@ pub(crate) fn continue_update(
     autostash: Option<StashRef>,
     recurse_submodules: bool,
 ) -> Result<UpdateOutcome, Error> {
-    let remaining = crate::conflict::conflicted_files(repo)?;
-    if !remaining.is_empty() {
-        // 还有没解决的,原样退回。
-        return Ok(UpdateOutcome::Conflicted {
-            files: remaining,
-            autostash,
-        });
-    }
+    let outcome = repo.with_write_lock(|| {
+        let remaining = crate::conflict::conflicted_files(repo)?;
+        if !remaining.is_empty() {
+            // 还有没解决的,原样退回。
+            return Ok(Some(UpdateOutcome::Conflicted {
+                files: remaining,
+                autostash: autostash.clone(),
+            }));
+        }
 
-    match in_progress(repo)? {
-        Some(Integration::Merge) => {
-            repo.git(&["-c", "rerere.enabled=true", "commit", "--no-edit"])?;
-        }
-        Some(Integration::Rebase) => {
-            // 跳过 editor,用现成 message 继续。
-            let out = repo.git_checked(&[
-                "-c",
-                "rerere.enabled=true",
-                "-c",
-                "core.editor=true",
-                "rebase",
-                "--continue",
-            ])?;
-            if !out.success {
-                // 序列里的下一个提交又冲突了(交互式变基/多提交变基常见):
-                // 重新探测,有真冲突就回到 ConflictView,让上层再调一次 continue 推进。
-                auto_resolve_rerere(repo)?;
-                let files = crate::conflict::conflicted_files(repo)?;
-                if !files.is_empty() {
-                    return Ok(UpdateOutcome::Conflicted { files, autostash });
+        match in_progress(repo)? {
+            Some(Integration::Merge) => {
+                let out = repo.git_checked(&[
+                    "-c",
+                    "rerere.enabled=true",
+                    "-c",
+                    "rerere.autoUpdate=true",
+                    "commit",
+                    "--no-edit",
+                ])?;
+                if !out.success {
+                    let files = crate::conflict::conflicted_files(repo)?;
+                    if !files.is_empty() {
+                        return Ok(Some(UpdateOutcome::Conflicted {
+                            files,
+                            autostash: autostash.clone(),
+                        }));
+                    }
+                    return Err(Error::Git {
+                        args: vec!["commit".into(), "--no-edit".into()],
+                        code: out.code,
+                        stderr: out.stderr,
+                    });
                 }
-                return Err(Error::Git {
-                    args: vec!["rebase".into(), "--continue".into()],
-                    code: out.code,
-                    stderr: out.stderr,
-                });
             }
+            Some(Integration::Rebase) => {
+                if let Some(conflicted) =
+                    continue_sequencer(repo, "rebase", autostash.clone())?
+                {
+                    return Ok(Some(conflicted));
+                }
+            }
+            Some(Integration::CherryPick) => {
+                if let Some(conflicted) =
+                    continue_sequencer(repo, "cherry-pick", autostash.clone())?
+                {
+                    return Ok(Some(conflicted));
+                }
+            }
+            Some(Integration::Revert) => {
+                if let Some(conflicted) =
+                    continue_sequencer(repo, "revert", autostash.clone())?
+                {
+                    return Ok(Some(conflicted));
+                }
+            }
+            None => {}
         }
-        Some(Integration::CherryPick) => {
-            repo.git(&[
-                "-c",
-                "core.editor=true",
-                "-c",
-                "rerere.enabled=true",
-                "cherry-pick",
-                "--continue",
-            ])?;
-        }
-        Some(Integration::Revert) => {
-            repo.git(&[
-                "-c",
-                "core.editor=true",
-                "-c",
-                "rerere.enabled=true",
-                "revert",
-                "--continue",
-            ])?;
-        }
-        None => {}
+        Ok(None)
+    })?;
+
+    if let Some(conflicted) = outcome {
+        return Ok(conflicted);
     }
 
     // 冲突解决后同步子仓库(失败不阻断:整合已提交,作为警告返回)。
@@ -281,52 +285,119 @@ pub(crate) fn continue_update(
     Ok(UpdateOutcome::Resolved)
 }
 
+/// 推进 rebase / cherry-pick / revert:遇新冲突返回 `Some(Conflicted)`;
+/// 冲突解决后变成空提交(与 HEAD 无差异)时自动 `--skip` 避免卡死。
+fn continue_sequencer(
+    repo: &Repo,
+    cmd: &str,
+    autostash: Option<StashRef>,
+) -> Result<Option<UpdateOutcome>, Error> {
+    let out = repo.git_checked_env(
+        &[
+            "-c",
+            "rerere.enabled=true",
+            "-c",
+            "rerere.autoUpdate=true",
+            "-c",
+            "core.editor=true",
+            cmd,
+            "--continue",
+        ],
+        &[("GIT_EDITOR", "true")],
+    )?;
+    if out.success {
+        return Ok(None);
+    }
+    auto_resolve_rerere(repo)?;
+    let files = crate::conflict::conflicted_files(repo)?;
+    if !files.is_empty() {
+        return Ok(Some(UpdateOutcome::Conflicted { files, autostash }));
+    }
+    // 仍在进行中且暂存区相对 HEAD 无净变更 = 冲突解决为空提交,尝试 --skip 收尾/推进。
+    if in_progress(repo)?.is_some()
+        && repo.git_checked(&["diff", "--cached", "--quiet"])?.success
+    {
+        let skip = repo.git_checked_env(
+            &[
+                "-c",
+                "rerere.enabled=true",
+                "-c",
+                "rerere.autoUpdate=true",
+                "-c",
+                "core.editor=true",
+                cmd,
+                "--skip",
+            ],
+            &[("GIT_EDITOR", "true")],
+        )?;
+        if skip.success {
+            return Ok(None);
+        }
+        auto_resolve_rerere(repo)?;
+        let files = crate::conflict::conflicted_files(repo)?;
+        if !files.is_empty() {
+            return Ok(Some(UpdateOutcome::Conflicted { files, autostash }));
+        }
+    }
+    Err(Error::Git {
+        args: vec![cmd.into(), "--continue".into()],
+        code: out.code,
+        stderr: out.stderr,
+    })
+}
+
 /// 完成 stash 还原冲突的解决:校验无残留冲突后丢弃已贴回的 autostash;
 /// 改动作为 WIP 留在工作区(不提交)。autostash 为 None 时按 label 扫描定位。
 pub(crate) fn finish_stash_restore(repo: &Repo, autostash: Option<StashRef>) -> Result<(), Error> {
-    let remaining = crate::conflict::conflicted_files(repo)?;
-    if !remaining.is_empty() {
-        return Err(Error::Precondition("仍有未解决的冲突文件".into()));
-    }
-    let stash = match autostash {
-        Some(s) => Some(s),
-        None => stash::find_autostash(repo)?,
-    };
-    if let Some(stash) = stash {
-        stash::drop_autostash(repo, &stash)?;
-    }
-    Ok(())
+    repo.with_write_lock(|| {
+        let remaining = crate::conflict::conflicted_files(repo)?;
+        if !remaining.is_empty() {
+            return Err(Error::Precondition("仍有未解决的冲突文件".into()));
+        }
+        let stash = match autostash {
+            Some(s) => Some(s),
+            None => stash::find_autostash(repo)?,
+        };
+        if let Some(stash) = stash {
+            stash::drop_autostash(repo, &stash)?;
+        }
+        Ok(())
+    })
 }
 
 /// 放弃 stash 还原:`reset --hard` 回到整合后的状态,**保留 stash**
 /// (原始工作区改动不丢,用户可重试)。
 pub(crate) fn abort_stash_restore(repo: &Repo) -> Result<(), Error> {
-    repo.git(&["reset", "--hard", "HEAD"])?;
-    Ok(())
+    repo.with_write_lock(|| {
+        repo.git(&["reset", "--hard", "HEAD"])?;
+        Ok(())
+    })
 }
 
 /// 放弃整合,回到 Update 之前的状态(含还原 autostash)。
 pub(crate) fn abort_update(repo: &Repo, autostash: Option<StashRef>) -> Result<(), Error> {
-    match in_progress(repo)? {
-        Some(Integration::Merge) => {
-            repo.git(&["merge", "--abort"])?;
+    repo.with_write_lock(|| {
+        match in_progress(repo)? {
+            Some(Integration::Merge) => {
+                repo.git(&["merge", "--abort"])?;
+            }
+            Some(Integration::Rebase) => {
+                repo.git(&["rebase", "--abort"])?;
+            }
+            Some(Integration::CherryPick) => {
+                repo.git(&["cherry-pick", "--abort"])?;
+            }
+            Some(Integration::Revert) => {
+                repo.git(&["revert", "--abort"])?;
+            }
+            None => {}
         }
-        Some(Integration::Rebase) => {
-            repo.git(&["rebase", "--abort"])?;
+        // 整合已撤销,贴回脏改动通常是干净的。
+        if let Some(stash) = autostash {
+            stash::autostash_pop(repo, &stash)?;
         }
-        Some(Integration::CherryPick) => {
-            repo.git(&["cherry-pick", "--abort"])?;
-        }
-        Some(Integration::Revert) => {
-            repo.git(&["revert", "--abort"])?;
-        }
-        None => {}
-    }
-    // 整合已撤销,贴回脏改动通常是干净的。
-    if let Some(stash) = autostash {
-        stash::autostash_pop(repo, &stash)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// 未完成整合的恢复信息:待解决冲突文件 + 扫回的 autostash。
@@ -560,19 +631,52 @@ fn update_on_branch(sub: &Repo, opts: &UpdateOptions) -> Result<SubmoduleUpdate,
     }
 }
 
-// rerere 重放后:把 rerere 已写回解法(内容冲突且不再有冲突标记)的文件自动 add。
+// rerere 重放后:仅对 rerere 明确记录过且为普通文本冲突的文件,在已无冲突标记时自动 add。
 //
-// 仅限内容冲突(both-modified / add-add):只有这两类才带 `<<<<<<<` 标记、才可能被
-// rerere 重放消解。modify/delete、delete/modify、二进制天生就没有冲突标记(git 把存活的
-// 一侧整份留在工作树),"无标记"并不代表已解决——它们需要用户决定保留/删除/取哪侧,
-// 绝不能在这里被当成 rerere 已解决而自动吞掉(否则会从冲突列表里凭空消失)。
+// 必须先查 `git rerere status` 并严格限定为普通文本文件(不跟随 symlink、跳过目录与非 UTF-8),
+// 否则单侧二进制/目录-文件/符号链接/子模块等无 `<<<<<<<` 标记的冲突会被误吞或抛 IO 错误。
 pub(crate) fn auto_resolve_rerere(repo: &Repo) -> Result<(), Error> {
     use crate::conflict::ConflictKind;
+    use std::collections::HashSet;
+
+    let rerere_out = repo.git_checked(&["-c", "rerere.enabled=true", "rerere", "status"])?;
+    if !rerere_out.success || rerere_out.stdout.trim().is_empty() {
+        return Ok(());
+    }
+    let rerere_paths: HashSet<PathBuf> = rerere_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if rerere_paths.is_empty() {
+        return Ok(());
+    }
+
     for cf in crate::conflict::classify_conflicts(repo)? {
         if !matches!(cf.kind, ConflictKind::BothModified | ConflictKind::AddAdd) {
             continue;
         }
-        let content = std::fs::read_to_string(repo.workdir().join(&cf.path))?;
+        if !rerere_paths.contains(&cf.path) {
+            continue;
+        }
+        let abs = repo.workdir().join(&cf.path);
+        let Ok(meta) = abs.symlink_metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
         if !content.lines().any(|l| l.starts_with("<<<<<<<")) {
             let p = cf
                 .path
@@ -727,6 +831,8 @@ fn merge(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
         "-c",
         "rerere.enabled=true",
         "-c",
+        "rerere.autoUpdate=true",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "merge",
         "--no-edit",
@@ -743,6 +849,8 @@ fn rebase(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
     let mut args = vec![
         "-c",
         "rerere.enabled=true",
+        "-c",
+        "rerere.autoUpdate=true",
         "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
@@ -762,6 +870,8 @@ fn merge_into(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<bool
         "-c",
         "rerere.enabled=true",
         "-c",
+        "rerere.autoUpdate=true",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "merge",
         "--no-edit",
@@ -778,6 +888,8 @@ fn rebase_onto(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<boo
     let mut args = vec![
         "-c",
         "rerere.enabled=true",
+        "-c",
+        "rerere.autoUpdate=true",
         "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
@@ -851,11 +963,13 @@ fn integrate_branch(
     Ok(UpdateOutcome::Resolved)
 }
 
-// 整合命令收尾:成功=false,有冲突文件=true,否则视为真失败=Err。
+// 整合命令收尾:成功=false,有冲突文件(或 rerere.autoUpdate 已自动暂存)=true,否则视为真失败=Err。
 fn finish_integration(repo: &Repo, out: crate::git::Output, args: &[&str]) -> Result<bool, Error> {
     if out.success {
         Ok(false)
-    } else if !crate::conflict::conflicted_files(repo)?.is_empty() {
+    } else if !crate::conflict::conflicted_files(repo)?.is_empty()
+        || (in_progress(repo)?.is_some() && git_dir(repo)?.join("MERGE_RR").exists())
+    {
         Ok(true)
     } else {
         Err(Error::Git {

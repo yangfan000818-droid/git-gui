@@ -24,6 +24,7 @@
     onClose,
     onChanged,
     onUndoable,
+    onConflict,
   }: {
     repos: StashRepo[];
     initialPath: string;
@@ -31,6 +32,8 @@
     onChanged: () => void;
     // 危险操作完成后上抛撤销凭据(由 +page 出带「撤销」按钮的 toast)。
     onUndoable?: (repoPath: string, message: string, action: unknown) => void;
+    // 弹出 stash 产生冲突时打开独立冲突解决窗口。
+    onConflict?: (repoPath: string) => void;
   } = $props();
 
   // 当前操作的目标仓库;初始为打开时选中的仓,之后仅由用户在下拉中切换(刻意只取初值)。
@@ -237,10 +240,17 @@
         reff,
       });
       if (typeof r === "object" && "Conflict" in r) {
+        onChanged();
+        if (onConflict) {
+          onConflict(targetPath);
+          return;
+        }
         await message(
           "弹出时有冲突,改动已带冲突标记留在工作区,请在改动列表中解决。",
           { title: "弹出有冲突", kind: "warning" },
         );
+        onClose();
+        return;
       }
       onChanged();
       onClose();

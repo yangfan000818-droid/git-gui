@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { applyTitleBar } from "$lib/titleBar";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
@@ -290,6 +290,7 @@
         });
       }
       await refresh();
+      await emit("conflict-done", { path, action: "aborted" });
     } catch (e) {
       error = String(e);
     }
@@ -2526,6 +2527,10 @@
       onClose={() => (showStash = false)}
       onChanged={refresh}
       onUndoable={showUndoToast}
+      onConflict={(repoPath) => {
+        showStash = false;
+        void openConflictResolutionFor(repoPath);
+      }}
     />
   {/if}
 

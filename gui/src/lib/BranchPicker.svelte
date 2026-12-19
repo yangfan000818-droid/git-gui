@@ -311,13 +311,26 @@
         branch,
         options: mergeOptions("Merge"),
       });
-      if (outcomeVariant(r) === "Conflicted") {
+      const variant = outcomeVariant(r);
+      if (variant === "Conflicted") {
         const d = outcomeData<{ files: string[]; autostash: StashRef | null }>(
           r,
           "Conflicted",
         )!;
         onConflict?.({ repoPath, files: d.files, autostash: d.autostash });
         onClose();
+        return;
+      }
+      if (variant === "StashRestoreConflict") {
+        const d = outcomeData<{ files: string[] }>(r, "StashRestoreConflict")!;
+        onConflict?.({ repoPath, files: d.files, autostash: null });
+        onClose();
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = outcomeData<{ error: string }>(r, "SubmoduleSyncFailed")!;
+        onSwitched();
+        error = `合并已完成，但子仓库同步失败：${d.error}`;
         return;
       }
       onSwitched();
@@ -338,13 +351,26 @@
         branch,
         options: mergeOptions("Rebase"),
       });
-      if (outcomeVariant(r) === "Conflicted") {
+      const variant = outcomeVariant(r);
+      if (variant === "Conflicted") {
         const d = outcomeData<{ files: string[]; autostash: StashRef | null }>(
           r,
           "Conflicted",
         )!;
         onConflict?.({ repoPath, files: d.files, autostash: d.autostash });
         onClose();
+        return;
+      }
+      if (variant === "StashRestoreConflict") {
+        const d = outcomeData<{ files: string[] }>(r, "StashRestoreConflict")!;
+        onConflict?.({ repoPath, files: d.files, autostash: null });
+        onClose();
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = outcomeData<{ error: string }>(r, "SubmoduleSyncFailed")!;
+        onSwitched();
+        error = `变基已完成，但子仓库同步失败：${d.error}`;
         return;
       }
       onSwitched();

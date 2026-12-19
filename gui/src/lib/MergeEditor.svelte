@@ -33,6 +33,7 @@
   let decisions = $state<Decision[]>([]);
   let edited = $state<string[]>([]); // 冲突 edited 模式的文本(每区域)
   let loading = $state(true);
+  let loadError = $state(false);
   let error = $state("");
   // 整文件手动编辑(无区域可解析时的退回 / 逃生口)。
   let manualMode = $state(false);
@@ -68,6 +69,7 @@
         edited = rs.map(() => "");
       }
     } catch (e) {
+      loadError = true;
       error = `加载合并视图失败:${String(e)}`;
     }
     loading = false;
@@ -254,9 +256,10 @@
     else editResult(i);
   }
 
-  // 键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑(在文本框内输入时不触发)。
+  // 键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑(在文本框内输入或手动编辑模式时不触发)。
   function handleKey(e: KeyboardEvent) {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (loading || writing || manualMode || e.ctrlKey || e.metaKey || e.altKey)
+      return;
     const t = e.target as HTMLElement | null;
     if (
       t &&
@@ -320,14 +323,35 @@
   // ── 写回 ──
   let writing = $state(false);
   async function write() {
+    if (writing || loading) return;
+    if (!manualMode && (loadError || regions.length === 0)) return;
     writing = true;
     error = "";
     try {
       const text = manualMode ? manualText : fullText;
       if (hasConflictMarkers(text)) {
-        error = "文本仍含冲突标记（<<<<<<< / >>>>>>>),请先清除再写入";
-        writing = false;
-        return;
+        const editedHasMarker =
+          manualMode ||
+          regions.some(
+            (r, i) =>
+              r.kind === "Conflict" &&
+              decisions[i] === "edited" &&
+              hasConflictMarkers(edited[i]),
+          );
+        if (editedHasMarker) {
+          error = "文本仍含冲突标记（<<<<<<< / >>>>>>>),请先清除再写入";
+          writing = false;
+          return;
+        }
+        // 非手动编辑且标记来自原文内容(如文档示例/字面量),确认后允许写入。
+        const ok = await ask(
+          "结果文本中包含形如 <<<<<<< 或 >>>>>>> 的行（来自原始文件正文）。确定按此内容写入?",
+          { title: "确认写入", kind: "warning" },
+        );
+        if (!ok) {
+          writing = false;
+          return;
+        }
       }
       await invoke("resolve_conflict_file", { path, filePath: file, text });
       dirty = false;
@@ -491,20 +515,35 @@
         title="键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑">⌨</span
       >
       <span class="me-spacer"></span>
-      <button class="me-btn" onclick={() => takeAll("left")}>全部取左</button>
-      <button class="me-btn" onclick={() => takeAll("right")}>全部取右</button>
       <button
         class="me-btn"
+        disabled={loadError || regions.length === 0}
+        onclick={() => takeAll("left")}>全部取左</button
+      >
+      <button
+        class="me-btn"
+        disabled={loadError || regions.length === 0}
+        onclick={() => takeAll("right")}>全部取右</button
+      >
+      <button
+        class="me-btn"
+        disabled={loadError || regions.length === 0}
         onclick={applyAllNonConflict}
         title="把所有非冲突更改并入结果">应用不冲突</button
       >
       <button class="me-btn" onclick={enterManual}>手动编辑</button>
       <button
         class="me-btn me-primary"
-        disabled={undecided > 0 || writing}
-        title={undecided > 0
-          ? `还有 ${undecided} 个冲突未决`
-          : "写入并标记已解决"}
+        disabled={loading ||
+          loadError ||
+          regions.length === 0 ||
+          undecided > 0 ||
+          writing}
+        title={loadError
+          ? "合并视图加载失败,无法写入"
+          : undecided > 0
+            ? `还有 ${undecided} 个冲突未决`
+            : "写入并标记已解决"}
         onclick={write}
       >
         {writing ? "写入中…" : "写入"}

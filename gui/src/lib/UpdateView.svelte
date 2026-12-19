@@ -490,6 +490,25 @@
     }
   }
 
+  // 若冲突窗口被外部放弃/已解决而未回传事件,主动检查仓库状态解除等待。
+  async function checkConflictWaitingStatus() {
+    if (phase !== "conflict_waiting" || !conflictPath) return;
+    try {
+      const cs = await invoke<ConflictState>("repo_conflict_state", {
+        path: conflictPath,
+      });
+      if (cs.kind === "None" && cs.files.length === 0) {
+        await onRefresh();
+        reset();
+        onClose();
+        return;
+      }
+      error = `仍有未完成冲突或整合（${cs.files.length} 个文件），请继续在冲突窗口处理。`;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   // ── 辅助 ──
   function onActivate(e: KeyboardEvent, fn: () => void) {
     if (e.key === "Enter" || e.key === " ") {
@@ -712,13 +731,22 @@
           解决或放弃后,本次更新会自动继续
         {/if}
       </p>
-      <button
-        class="btn-primary"
-        onclick={() => invoke("open_conflict_window", { path: conflictPath })}
-        title="若误关了冲突窗口,点此重新打开"
-      >
-        重新打开冲突窗口
-      </button>
+      <div class="cw-actions">
+        <button
+          class="btn-primary"
+          onclick={() => invoke("open_conflict_window", { path: conflictPath })}
+          title="若误关了冲突窗口,点此重新打开"
+        >
+          重新打开冲突窗口
+        </button>
+        <button
+          class="btn-secondary"
+          onclick={() => void checkConflictWaitingStatus()}
+          title="若已在终端或别处处理完,探测状态并退出等待"
+        >
+          检查状态
+        </button>
+      </div>
     </div>
   {/if}
 </div>
@@ -974,6 +1002,26 @@
       "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
     padding-left: 20px;
+  }
+
+  /* ── 冲突等待操作 ── */
+  .cw-actions {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn-secondary {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    color: var(--text-primary);
+    padding: 6px 14px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    border-color: var(--accent-cyan);
   }
 
   /* ── 冲突解决（由 ConflictView 组件自行管理样式） ── */

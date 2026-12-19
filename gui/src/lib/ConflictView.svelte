@@ -8,13 +8,12 @@
   import { ask } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
   import MergeEditor from "$lib/MergeEditor.svelte";
-
-  type ConflictKind =
-    "BothModified" | "ModifyDelete" | "DeleteModify" | "AddAdd" | "Binary";
-
-  interface StashRef {
-    label: string;
-  }
+  import {
+    canUndoKind,
+    isContentKind,
+    resolveCommandFor,
+  } from "$lib/conflictState";
+  import type { ConflictFile, ConflictKind, StashRef } from "$lib/gitTypes";
 
   let {
     path,
@@ -26,9 +25,10 @@
     onAbort,
     onReload,
     onDirtyChange,
+    onResolvedPathsChange,
   }: {
     path: string;
-    conflictFiles: string[];
+    conflictFiles: ConflictFile[];
     autostash?: StashRef | null;
     initialFile?: string; // 打开时定位到的文件
     stashRestore?: boolean; // true=stash 还原冲突,仅影响文案
@@ -38,6 +38,8 @@
     onReload?: () => Promise<void>;
     // 有未写入的取舍时上报宿主窗口,供关窗 / 切换上下文前确认。
     onDirtyChange?: (dirty: boolean) => void;
+    // 上报本窗口已解决的文件路径集合,供宿主 probeStale 避免误报。
+    onResolvedPathsChange?: (paths: Set<string>) => void;
   } = $props();
 
   interface FileState {
@@ -48,15 +50,6 @@
     error: string;
   }
 
-  function isContentKind(k: ConflictKind): boolean {
-    return k === "BothModified" || k === "AddAdd";
-  }
-  // 能否撤销已解决:`checkout -m` 重放合并需要两侧 blob 都在。
-  // 一侧改一侧删的类型缺被删那侧的版本,git 无从重放(后端也会拦并说明原因)。
-  function canUndo(k: ConflictKind): boolean {
-    return k !== "ModifyDelete" && k !== "DeleteModify";
-  }
-
   let fileStates = $state<FileState[]>([]);
   let activeFile = $state(0);
   // 清单多选(⌘/Ctrl+点击):用于批量接受一侧。
@@ -64,21 +57,18 @@
   let view = $state<"list" | "editor">("list");
   let loading = $state(true);
   let globalError = $state("");
+  // 仓库级操作互斥:避免跨文件并发 resolve / undoOne 确认挂起期间继续整合踩 index.lock。
+  let opBusy = $state(false);
+  let finishing = $state(false);
+  let anyBusy = $derived(
+    finishing || opBusy || fileStates.some((fs) => fs.resolving),
+  );
 
-  onMount(async () => {
-    loading = true;
-    const kinds: Record<string, ConflictKind> = {};
-    try {
-      const cs = await invoke<{
-        files: { path: string; kind: ConflictKind }[];
-      }>("repo_conflict_state", { path });
-      for (const cf of cs.files) kinds[cf.path] = cf.kind;
-    } catch {
-      // 取不到分类:全按内容冲突处理。
-    }
-    fileStates = conflictFiles.map((f) => ({
-      path: f,
-      kind: kinds[f] ?? "BothModified",
+  onMount(() => {
+    // 直接复用父级 repo_conflict_state 返回的 kind,不再发起易失败的二次请求并静默降级 BothModified。
+    fileStates = conflictFiles.map((cf) => ({
+      path: cf.path,
+      kind: cf.kind,
       written: false,
       resolving: false,
       error: "",
@@ -94,6 +84,12 @@
       activeFile = 0;
     }
     loading = false;
+  });
+
+  $effect(() => {
+    onResolvedPathsChange?.(
+      new Set(fileStates.filter((fs) => fs.written).map((fs) => fs.path)),
+    );
   });
 
   let currentFile = $derived(fileStates[activeFile]);
@@ -117,8 +113,16 @@
   }
   function fileIcon(fs: FileState): string {
     if (fs.written) return "✓";
-    if (fs.kind === "Binary") return "⬡";
-    if (fs.kind === "ModifyDelete" || fs.kind === "DeleteModify") return "⊘";
+    if (fs.kind === "Binary" || fs.kind === "Submodule") return "⬡";
+    if (fs.kind === "Symlink") return "↗";
+    if (
+      fs.kind === "ModifyDelete" ||
+      fs.kind === "DeleteModify" ||
+      fs.kind === "AddedByUs" ||
+      fs.kind === "AddedByThem" ||
+      fs.kind === "BothDeleted"
+    )
+      return "⊘";
     return "◆";
   }
 
@@ -135,6 +139,21 @@
           yours: { text: "已删除", tone: "del" },
           theirs: { text: "已修改", tone: "mod" },
         };
+      case "AddedByUs":
+        return {
+          yours: { text: "已添加", tone: "add" },
+          theirs: { text: "未存在", tone: "del" },
+        };
+      case "AddedByThem":
+        return {
+          yours: { text: "未存在", tone: "del" },
+          theirs: { text: "已添加", tone: "add" },
+        };
+      case "BothDeleted":
+        return {
+          yours: { text: "已删除", tone: "del" },
+          theirs: { text: "已删除", tone: "del" },
+        };
       case "AddAdd":
         return {
           yours: { text: "已添加", tone: "add" },
@@ -142,8 +161,18 @@
         };
       case "Binary":
         return {
-          yours: { text: "已修改(二进制)", tone: "mod" },
-          theirs: { text: "已修改(二进制)", tone: "mod" },
+          yours: { text: "已修改(二进制/非UTF-8)", tone: "mod" },
+          theirs: { text: "已修改(二进制/非UTF-8)", tone: "mod" },
+        };
+      case "Submodule":
+        return {
+          yours: { text: "子模块指针", tone: "mod" },
+          theirs: { text: "子模块指针", tone: "mod" },
+        };
+      case "Symlink":
+        return {
+          yours: { text: "符号链接", tone: "mod" },
+          theirs: { text: "符号链接", tone: "mod" },
         };
       default:
         return {
@@ -160,37 +189,14 @@
   }
 
   // 整文件取一侧:按冲突类型映射到对应后端命令。成功返回 true。
-  // resolving 守卫防止连点竞态(await 完成前 written 仍为 false,两次会并发跑破坏性命令)。
+  // resolving 守卫防止单文件连点竞态;外层调用者通过 opBusy 保证仓库级串行。
   async function acceptSide(
     i: number,
     side: "yours" | "theirs",
   ): Promise<boolean> {
     const fs = fileStates[i];
     if (!fs || fs.written || fs.resolving) return false;
-    let cmd: string;
-    const extra: Record<string, unknown> = {};
-    switch (fs.kind) {
-      case "BothModified":
-      case "AddAdd":
-      case "Binary":
-        cmd = "resolve_conflict_take_side";
-        extra.side = side === "yours" ? "Ours" : "Theirs";
-        break;
-      case "ModifyDelete":
-        // 我改/对方删:接受您的=保留我的改;接受他们的=接受删除。
-        cmd =
-          side === "yours"
-            ? "resolve_conflict_keep"
-            : "resolve_conflict_remove";
-        break;
-      case "DeleteModify":
-        // 我删/对方改:接受您的=接受删除;接受他们的=保留对方的改。
-        cmd =
-          side === "yours"
-            ? "resolve_conflict_remove"
-            : "resolve_conflict_keep";
-        break;
-    }
+    const { cmd, extra } = resolveCommandFor(fs.kind, side);
     fs.resolving = true;
     try {
       await invoke(cmd, { path, filePath: fs.path, ...extra });
@@ -205,39 +211,51 @@
     }
   }
 
-  // 单文件取一侧(右侧动作区按钮):清掉上一次的批量汇总再动手。
+  // 单文件取一侧(右侧动作区按钮):仓库级互斥,清掉上一次的批量汇总再动手。
   async function acceptOne(i: number, side: "yours" | "theirs") {
-    globalError = "";
-    await acceptSide(i, side);
-    if (fileStates[i]?.written) advanceToNextPending();
+    if (anyBusy) return;
+    opBusy = true;
+    try {
+      globalError = "";
+      await acceptSide(i, side);
+      if (fileStates[i]?.written) advanceToNextPending();
+    } finally {
+      opBusy = false;
+    }
   }
 
   // 撤销一次已解决:git 重放合并,文件回到冲突态重新选。
-  // 工作区那份内容会被冲突标记覆盖 —— 手工编辑过的要先确认。
+  // 入口(含 ask() 确认之前)即置仓库级互斥,防止连点双发或挂起时按 c 并发 continue。
   async function undoOne(i: number) {
     const fs = fileStates[i];
-    if (!fs || !fs.written || fs.resolving) return;
-    const ok = await ask(
-      `撤销「${fileName(fs.path)}」的解决结果?\n该文件会回到冲突态重新选,工作区里这个文件当前的内容(含手工编辑)将被冲突标记覆盖。`,
-      { title: "撤销解决", kind: "warning" },
-    );
-    if (!ok) return;
-    globalError = "";
-    fs.resolving = true;
+    if (!fs || !fs.written || anyBusy) return;
+    opBusy = true;
     try {
-      await invoke("unresolve_conflict", { path, filePath: fs.path });
-      fs.written = false;
-      fs.error = "";
-      activeFile = i;
-    } catch (e) {
-      fs.error = String(e);
+      const ok = await ask(
+        `撤销「${fileName(fs.path)}」的解决结果?\n该文件会回到冲突态重新选,工作区里这个文件当前的内容(含手工编辑)将被冲突标记覆盖。`,
+        { title: "撤销解决", kind: "warning" },
+      );
+      if (!ok) return;
+      globalError = "";
+      fs.resolving = true;
+      try {
+        await invoke("unresolve_conflict", { path, filePath: fs.path });
+        fs.written = false;
+        fs.error = "";
+        activeFile = i;
+      } catch (e) {
+        fs.error = String(e);
+      } finally {
+        fs.resolving = false;
+      }
     } finally {
-      fs.resolving = false;
+      opBusy = false;
     }
   }
 
   // 批量接受一侧:对选中的文件串行 resolve(避免并发踩);不可逆,二次确认。
   async function acceptBatch(side: "yours" | "theirs") {
+    if (anyBusy) return;
     const idxs = selectedIdx.filter((i) => {
       const f = fileStates[i];
       return f && !f.written && !f.resolving;
@@ -246,23 +264,28 @@
       selectedIdx = [];
       return;
     }
-    const label = side === "yours" ? "您的(本地)" : "他们的(传入)";
-    const ok = await ask(
-      `对选中的 ${idxs.length} 个文件统一接受${label}更改?\n这会用整份文件覆盖取舍结果;选错了可以逐个「撤销解决」重来(改/删类冲突除外)。`,
-      { title: "批量解决", kind: "warning" },
-    );
-    if (!ok) return;
-    globalError = "";
-    const failed: string[] = [];
-    for (const i of idxs) {
-      if (!(await acceptSide(i, side))) {
-        failed.push(`· ${fileStates[i].path}:${fileStates[i].error}`);
+    opBusy = true;
+    try {
+      const label = side === "yours" ? "您的(本地)" : "他们的(传入)";
+      const ok = await ask(
+        `对选中的 ${idxs.length} 个文件统一接受${label}更改?\n这会用整份文件覆盖取舍结果;选错了可以逐个「撤销解决」重来(改/删/单侧类除外)。`,
+        { title: "批量解决", kind: "warning" },
+      );
+      if (!ok) return;
+      globalError = "";
+      const failed: string[] = [];
+      for (const i of idxs) {
+        if (!(await acceptSide(i, side))) {
+          failed.push(`· ${fileStates[i].path}:${fileStates[i].error}`);
+        }
       }
-    }
-    selectedIdx = [];
-    // 逐行的 error 只有选中那行会渲染,批量失败必须汇总出来,否则静默失败。
-    if (failed.length > 0) {
-      globalError = `${failed.length} / ${idxs.length} 个文件解决失败:\n${failed.join("\n")}`;
+      selectedIdx = [];
+      // 逐行的 error 只有选中那行会渲染,批量失败必须汇总出来,否则静默失败。
+      if (failed.length > 0) {
+        globalError = `${failed.length} / ${idxs.length} 个文件解决失败:\n${failed.join("\n")}`;
+      }
+    } finally {
+      opBusy = false;
     }
   }
 
@@ -298,12 +321,13 @@
     selectedIdx = [];
   }
 
-  function onEditorWritten() {
-    const fs = fileStates[activeFile];
+  function onEditorWritten(writtenPath: string) {
+    const fs = fileStates.find((f) => f.path === writtenPath);
     if (fs) {
       fs.written = true;
       fs.error = "";
     }
+    editorDirty = false;
     view = "list";
     advanceToNextPending();
   }
@@ -332,10 +356,9 @@
     backToList();
   }
 
-  // ── 继续 / 放弃:in-flight 守卫,双击不会并发跑两次 commit / rebase --continue ──
-  let finishing = $state(false);
+  // ── 继续 / 放弃:仓库级互斥守卫,双击或撤销期间不会并发跑 commit / rebase --continue ──
   async function runContinue() {
-    if (finishing || !allWritten) return;
+    if (anyBusy || !allWritten) return;
     finishing = true;
     try {
       await onContinue();
@@ -344,7 +367,7 @@
     }
   }
   async function runAbort() {
-    if (finishing) return;
+    if (anyBusy) return;
     finishing = true;
     try {
       await onAbort();
@@ -355,7 +378,7 @@
 
   // ── 键盘:清单导航 / 继续 / 放弃;编辑页 Esc 返回 ──
   function handleKey(e: KeyboardEvent) {
-    if (loading || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (loading || anyBusy || e.ctrlKey || e.metaKey || e.altKey) return;
     const t = e.target as HTMLElement | null;
     if (
       t &&
@@ -425,7 +448,7 @@
         <MergeEditor
           {path}
           file={currentFile.path}
-          onWritten={onEditorWritten}
+          onWritten={() => onEditorWritten(currentFile.path)}
           onDirtyChange={(d) => (editorDirty = d)}
         />
       {/key}
@@ -521,23 +544,33 @@
       <aside class="cf-actions">
         {#if selectedIdx.length > 0}
           <p class="cf-act-note">已选 {selectedIdx.length} 个文件</p>
-          <button class="btn-act" onclick={() => acceptBatch("yours")}>
+          <button
+            class="btn-act"
+            disabled={anyBusy}
+            onclick={() => acceptBatch("yours")}
+          >
             接受您的({selectedIdx.length})
           </button>
-          <button class="btn-act" onclick={() => acceptBatch("theirs")}>
+          <button
+            class="btn-act"
+            disabled={anyBusy}
+            onclick={() => acceptBatch("theirs")}
+          >
             接受他们的({selectedIdx.length})
           </button>
-          <button class="btn-act" onclick={clearSel}>取消选择</button>
+          <button class="btn-act" disabled={anyBusy} onclick={clearSel}
+            >取消选择</button
+          >
           <p class="cf-act-hint">
-            整文件取舍;选错了可以逐个「撤销解决」重来(改/删类除外)。
+            整文件取舍;选错了可以逐个「撤销解决」重来(改/删/单侧类除外)。
           </p>
         {:else if currentFile}
           {#if currentFile.written}
             <p class="cf-act-note">「{fileName(currentFile.path)}」已解决 ✓</p>
-            {#if canUndo(currentFile.kind)}
+            {#if canUndoKind(currentFile.kind)}
               <button
                 class="btn-act"
-                disabled={currentFile.resolving}
+                disabled={anyBusy}
                 onclick={() => undoOne(activeFile)}
                 title="回到冲突态重新选(工作区该文件会被冲突标记覆盖)"
               >
@@ -546,7 +579,7 @@
               {#if isContentKind(currentFile.kind)}
                 <button
                   class="btn-act btn-act-merge"
-                  disabled={currentFile.resolving}
+                  disabled={anyBusy}
                   onclick={() => openMerge(activeFile)}
                   title="再次编辑这个文件的最终内容"
                 >
@@ -555,29 +588,37 @@
               {/if}
             {:else}
               <p class="cf-act-hint">
-                「一侧修改、一侧删除」类冲突缺少被删那侧的版本,无法撤销;
+                该类型冲突缺少完整双侧版本,无法撤销;
                 如需改主意,只能放弃整合后重来。
               </p>
             {/if}
+          {:else if currentFile.kind === "BothDeleted"}
+            <button
+              class="btn-act"
+              disabled={anyBusy}
+              onclick={() => acceptOne(activeFile, "yours")}
+            >
+              确认删除（接受双方删除）
+            </button>
+            <p class="cf-act-hint">双方均已删除或重命名移除该路径。</p>
           {:else}
             <button
               class="btn-act"
-              disabled={currentFile.resolving}
+              disabled={anyBusy}
               onclick={() => acceptOne(activeFile, "yours")}
             >
               接受您的更改
             </button>
             <button
               class="btn-act"
-              disabled={currentFile.resolving}
+              disabled={anyBusy}
               onclick={() => acceptOne(activeFile, "theirs")}
             >
               接受他们的
             </button>
             <button
               class="btn-act btn-act-merge"
-              disabled={!isContentKind(currentFile.kind) ||
-                currentFile.resolving}
+              disabled={!isContentKind(currentFile.kind) || anyBusy}
               onclick={() => openMerge(activeFile)}
               title={isContentKind(currentFile.kind)
                 ? "打开三栏合并编辑器"
@@ -598,7 +639,7 @@
     <div class="bottom-actions">
       <button
         class="btn-primary"
-        disabled={!allWritten || finishing}
+        disabled={!allWritten || anyBusy}
         onclick={runContinue}
         title={stashRestore
           ? "所有冲突已解决后,完成还原(改动留在工作区,丢弃 stash)"
@@ -608,7 +649,7 @@
       </button>
       <button
         class="btn-danger"
-        disabled={finishing}
+        disabled={anyBusy}
         onclick={runAbort}
         title={stashRestore
           ? "放弃还原,回到整合后状态(改动保留在 stash)"
@@ -619,7 +660,7 @@
       {#if onReload}
         <button
           class="btn-plain"
-          disabled={finishing}
+          disabled={anyBusy}
           onclick={() => void onReload?.()}
           title="重新探测冲突态(在终端或别处改动过之后)"
         >

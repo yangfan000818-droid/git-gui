@@ -317,14 +317,17 @@ mod settings_tests {
 
 // ── 冲突解决窗口上下文:开窗时写入,窗口挂载时取出 ──
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ConflictContext {
     path: String,
     initial_file: Option<String>,
 }
 
 #[derive(Default)]
-struct ConflictCtx(Mutex<Option<ConflictContext>>);
+struct ConflictCtx {
+    current: Mutex<Option<ConflictContext>>,
+    open_lock: Mutex<()>,
+}
 
 // ── 取消注册表:op_id → CancelToken,供前端取消长操作 ──
 
@@ -1179,22 +1182,19 @@ async fn open_conflict_window(
     path: String,
     initial_file: Option<String>,
 ) -> Result<(), String> {
+    // 串行化"查窗 + 建窗",消除快速双击并发建窗导致的 label 冲突。
+    let _open_guard = state.open_lock.lock().unwrap_or_else(|e| e.into_inner());
     let next = ConflictContext { path, initial_file };
-    // 上下文真变了才通知窗口重载:重载会重建 ConflictView,丢掉正在进行的合并取舍。
-    // 反复点主界面的「解决冲突」通常是同一个上下文,那种情况只聚焦、不重载。
-    let changed = {
-        let mut cur = state.0.lock().unwrap();
-        let changed = cur.as_ref() != Some(&next);
-        *cur = Some(next);
-        changed
-    };
     if let Some(w) = app.get_webview_window("conflict") {
-        if changed {
-            let _ = w.emit("conflict-context-changed", ());
-        }
+        let _ = w.unminimize();
+        let _ = w.show();
         let _ = w.set_focus();
+        // 不在此预先改写 current:若窗口有未写入取舍且用户取消切换,Rust 侧上下文不得漂移。
+        // 带负载通知窗口,由窗口决定静默探测或确认切换后调用 sync_conflict_context。
+        let _ = w.emit("conflict-context-changed", &next);
         return Ok(());
     }
+    *state.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
     // dev:Vite 提供 /conflict 路由;prod:静态资源协议无 SPA 回退,加载预渲染的 conflict.html。
     let route = if cfg!(debug_assertions) {
         "conflict"
@@ -1212,10 +1212,21 @@ async fn open_conflict_window(
     Ok(())
 }
 
+/// 冲突窗口确认切换上下文后同步托管状态,避免取消确认时提前改写。
+#[tauri::command]
+fn sync_conflict_context(
+    state: State<ConflictCtx>,
+    path: String,
+    initial_file: Option<String>,
+) {
+    *state.current.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(ConflictContext { path, initial_file });
+}
+
 /// 冲突窗口取自身上下文(仓库路径 + 初始定位文件)。
 #[tauri::command]
 fn get_conflict_context(state: State<ConflictCtx>) -> Option<ConflictContext> {
-    state.0.lock().unwrap().clone()
+    state.current.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// 整文件对齐三路 diff,供 WebStorm 式三栏合并编辑器渲染。
@@ -2065,6 +2076,7 @@ pub fn run() {
             read_conflict_segments,
             merge_regions_cmd,
             open_conflict_window,
+            sync_conflict_context,
             get_conflict_context,
             repo_conflict_state,
             resolve_conflict_keep,

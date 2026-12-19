@@ -19,12 +19,29 @@ pub enum PopResult {
     Conflict(Vec<PathBuf>),
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 /// gitcore 创建的 autostash 标签前缀(用于扫描识别)。
 const AUTOSTASH_TAG: &str = "gitcore-autostash:";
 
-/// 生成一个带进程标识的 autostash 标签。
+/// 生成进程内唯一的 autostash 标签(pid + 纳秒时间戳 + 单调计数),避免同进程多次创建碰撞。
 pub(crate) fn autostash_label() -> String {
-    format!("{AUTOSTASH_TAG}{}", std::process::id())
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{AUTOSTASH_TAG}{}-{nanos}-{seq}", std::process::id())
+}
+
+/// 从 stash subject 中提取完整的 `gitcore-autostash:...` 标签。
+pub(crate) fn extract_autostash_label(subject: &str) -> Option<&str> {
+    let pos = subject.find(AUTOSTASH_TAG)?;
+    let tail = &subject[pos..];
+    let token = tail.split_whitespace().next()?;
+    Some(token)
 }
 
 /// 工作区脏则 stash(含 untracked)并返回引用;干净返回 None。
@@ -68,26 +85,35 @@ pub(crate) fn drop_autostash(repo: &Repo, stash: &StashRef) -> Result<(), Error>
 pub(crate) fn find_autostash(repo: &Repo) -> Result<Option<StashRef>, Error> {
     let list = repo.git(&["stash", "list", "--format=%gs"])?;
     for line in list.lines() {
-        if let Some(pos) = line.find(AUTOSTASH_TAG) {
+        if let Some(label) = extract_autostash_label(line) {
             return Ok(Some(StashRef {
-                label: line[pos..].trim().to_string(),
+                label: label.to_string(),
             }));
         }
     }
     Ok(None)
 }
 
-// 在 stash 列表里按 label 找到形如 stash@{N} 的引用。
+// 在 stash 列表里按完整 label 精确查找形如 stash@{N} 的引用;多命中时报错避免误删。
 fn locate(repo: &Repo, label: &str) -> Result<Option<String>, Error> {
-    let list = repo.git(&["stash", "list", "--format=%gd %gs"])?;
+    let expected = extract_autostash_label(label).unwrap_or_else(|| label.trim());
+    let list = repo.git(&["stash", "list", "--format=%gd%x00%gs"])?;
+    let mut matches = Vec::new();
     for line in list.lines() {
-        if line.contains(label) {
-            if let Some(reff) = line.split_whitespace().next() {
-                return Ok(Some(reff.to_string()));
-            }
+        let Some((reff, subject)) = line.split_once('\0') else {
+            continue;
+        };
+        if extract_autostash_label(subject) == Some(expected) {
+            matches.push(reff.to_string());
         }
     }
-    Ok(None)
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => Err(Error::Precondition(format!(
+            "存在多个同标签 autostash（{expected}），请手动检查 git stash list 以免误删"
+        ))),
+    }
 }
 
 // ========== 手动 stash 管理 ==========
@@ -204,4 +230,23 @@ pub(crate) fn stash_drop(repo: &Repo, reff: &str) -> Result<crate::undo::UndoAct
         .to_string();
     repo.git(&["stash", "drop", reff])?;
     Ok(crate::undo::UndoAction::RestoreStash { sha, message })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostash_label_unique_within_same_process() {
+        let a = autostash_label();
+        let b = autostash_label();
+        let c = autostash_label();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        assert_eq!(
+            extract_autostash_label(&format!("On main: {a}")),
+            Some(a.as_str())
+        );
+    }
 }

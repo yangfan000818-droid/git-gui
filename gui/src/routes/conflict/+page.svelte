@@ -8,32 +8,40 @@
   import { ask } from "@tauri-apps/plugin-dialog";
   import { onMount, onDestroy } from "svelte";
   import ConflictView from "$lib/ConflictView.svelte";
+  import {
+    classifyContinueOutcome,
+    detectStaleReason,
+  } from "$lib/conflictState";
+  import type {
+    ConflictFile,
+    ConflictState,
+    IntegrationKind,
+    StashRef,
+  } from "$lib/gitTypes";
   import "../../lib/themes.css";
 
-  interface StashRef {
-    label: string;
-  }
-  type IntegrationKind = "Merge" | "Rebase" | "CherryPick" | "Revert" | "None";
-  interface ConflictState {
-    kind: IntegrationKind;
-    files: { path: string; kind: string }[];
-    autostash: StashRef | null;
+  interface ConflictContext {
+    path: string;
+    initial_file: string | null;
   }
 
   let path = $state("");
   let initialFile = $state<string | undefined>(undefined);
-  let files = $state<string[]>([]);
+  let files = $state<ConflictFile[]>([]);
   let autostash = $state<StashRef | null>(null);
   let kind = $state<IntegrationKind>("None");
   let stashRestore = $derived(kind === "None");
+  // 记录本窗口自身已解决的文件路径,供 probeStale 区分"自己刚解的"与"外部变动"。
+  let resolvedPaths = $state<Set<string>>(new Set());
   let ready = $state(false);
   let error = $state("");
   let notice = $state(""); // 非错误提示(如多提交变基推进到下一个冲突)
-  // 窗口内容已过期(整合在别处结束 / 外部新增了冲突文件);提示用户刷新,不自动重挂打断操作。
+  // 窗口内容已过期(整合在别处结束 / 外部改动了冲突文件);提示用户刷新,不自动重挂打断操作。
   let stale = $state("");
   let dirty = $state(false); // ConflictView 上报:编辑页有未写入的取舍
   let busy = $state(false); // 继续 / 放弃进行中
   let reloadKey = $state(0); // 上下文变化 / 多提交再冲突时强制 ConflictView 重挂
+  let contextSeq = 0; // 请求序号:防止连发 conflict-context-changed 乱序响应覆盖新上下文
 
   async function applyAppearance() {
     try {
@@ -61,35 +69,50 @@
   async function loadState() {
     const cs = await invoke<ConflictState>("repo_conflict_state", { path });
     kind = cs.kind;
-    files = cs.files.map((f) => f.path);
+    files = cs.files;
     autostash = cs.autostash;
+    resolvedPaths = new Set();
   }
 
   // 重获焦点时静默探测:窗口只在 onMount / 上下文切换时取过状态,期间用户可能在终端
   // 解决了冲突,或在主窗 banner 放弃了整合。只提示,不自动重挂——重挂会丢正在做的取舍。
-  async function probeStale() {
-    if (!ready || !path || busy) return;
+  async function probeStale(): Promise<boolean> {
+    if (!ready || !path || busy) return false;
+    const reqPath = path;
     try {
-      const cs = await invoke<ConflictState>("repo_conflict_state", { path });
-      // 整合已在别处收尾(完成或放弃):本窗口的继续 / 放弃都已失去对象。
-      // stash 还原模式本就 kind=None,无从区分,跳过这一判定。
-      if (!stashRestore && cs.kind === "None") {
-        stale = "本次整合已在别处结束(已完成或已放弃),此窗口的内容已过期。";
-        return;
-      }
-      const added = cs.files.filter((f) => !files.includes(f.path));
-      if (added.length > 0) {
-        stale = `检测到 ${added.length} 个新的冲突文件,点「刷新」重新载入。`;
-        return;
-      }
-      stale = "";
+      const cs = await invoke<ConflictState>("repo_conflict_state", {
+        path: reqPath,
+      });
+      if (path !== reqPath) return false;
+      stale = detectStaleReason(
+        {
+          kind,
+          files,
+          autostashLabel: autostash?.label ?? null,
+          resolvedPaths,
+        },
+        cs,
+      );
+      return stale !== "";
     } catch {
       // 探测失败不打扰用户,保持现状。
+      return false;
     }
   }
 
   // 重载会重建 ConflictView,正在进行的取舍会丢 → 先确认。
-  async function reloadContext() {
+  async function reloadContext(overrideCtx?: ConflictContext) {
+    const sameTarget =
+      overrideCtx &&
+      overrideCtx.path === path &&
+      (overrideCtx.initial_file ?? undefined) === initialFile;
+    if (sameTarget) {
+      const isStale = await probeStale();
+      if (!dirty && isStale) {
+        await loadContext(overrideCtx);
+      }
+      return;
+    }
     if (dirty) {
       const ok = await ask(
         "当前文件有未写入的取舍,载入新的冲突上下文会丢弃它们。确定继续?",
@@ -98,29 +121,44 @@
       if (!ok) return;
       dirty = false;
     }
-    await loadContext();
+    if (overrideCtx) {
+      void invoke("sync_conflict_context", {
+        path: overrideCtx.path,
+        initialFile: overrideCtx.initial_file,
+      }).catch(() => {});
+    }
+    await loadContext(overrideCtx);
   }
 
-  async function loadContext() {
+  async function loadContext(overrideCtx?: ConflictContext) {
+    const seq = ++contextSeq;
     ready = false;
     error = "";
     notice = "";
     stale = "";
     try {
-      const ctx = await invoke<{
-        path: string;
-        initial_file: string | null;
-      } | null>("get_conflict_context");
+      const ctx =
+        overrideCtx ??
+        (await invoke<ConflictContext | null>("get_conflict_context"));
+      if (seq !== contextSeq) return;
       if (!ctx) {
         error = "无冲突上下文";
         return;
       }
+      const cs = await invoke<ConflictState>("repo_conflict_state", {
+        path: ctx.path,
+      });
+      if (seq !== contextSeq) return;
       path = ctx.path;
       initialFile = ctx.initial_file ?? undefined;
-      await loadState();
+      kind = cs.kind;
+      files = cs.files;
+      autostash = cs.autostash;
+      resolvedPaths = new Set();
       reloadKey++;
       ready = true;
     } catch (e) {
+      if (seq !== contextSeq) return;
       error = String(e);
     }
   }
@@ -130,9 +168,12 @@
   let unlistenFocus: UnlistenFn | null = null;
   onMount(async () => {
     await applyAppearance();
-    unlisten = await listen("conflict-context-changed", () => {
-      void reloadContext();
-    });
+    unlisten = await listen<ConflictContext | null>(
+      "conflict-context-changed",
+      (e) => {
+        void reloadContext(e.payload ?? undefined);
+      },
+    );
     // 切出去(终端解冲突 / 主窗放弃整合)再切回来 → 探测一次,对标主窗的 focus 刷新。
     unlistenFocus = await getCurrentWindow().onFocusChanged(
       ({ payload: focused }) => {
@@ -180,19 +221,30 @@
           autostash,
           recurseSubmodules: false,
         });
-        // 仍冲突 → 重载续解,不关窗。两种成因看文件列表变没变区分,
-        // 否则用户只看到窗口一闪回到清单页、列表还变了,完全不知道发生了什么。
-        if (typeof r === "object" && r !== null && "Conflicted" in r) {
-          const next =
-            (r as { Conflicted: { files: string[] } }).Conflicted.files ?? [];
+        const outcome = classifyContinueOutcome(r);
+        // 仍冲突 → 重载续解,不关窗。清空 initialFile,避免下一轮变基含同名文件时再次强跳编辑器。
+        if (outcome.kind === "conflicted") {
+          const prevPaths = files.map((f) => f.path);
           const unchanged =
-            next.length === files.length &&
-            next.every((f) => files.includes(f));
+            outcome.files.length === prevPaths.length &&
+            outcome.files.every((f) => prevPaths.includes(f));
+          initialFile = undefined;
           await loadState();
           reloadKey++;
           notice = unchanged
             ? "git 认为这些文件仍未解决(可能被外部改动了),请重新处理后再继续。"
             : `上一段整合已完成,下一个提交又产生了冲突,已载入新的 ${files.length} 个冲突文件。`;
+          return;
+        }
+        if (outcome.kind === "stash_restore_conflict") {
+          initialFile = undefined;
+          await loadState();
+          reloadKey++;
+          notice = `整合已完成，但还原暂存改动时产生了 ${files.length} 个冲突文件，请继续解决后点「完成还原」。`;
+          return;
+        }
+        if (outcome.kind === "submodule_sync_failed") {
+          error = `主仓库整合已完成，但子仓库同步失败：\n${outcome.error}`;
           return;
         }
       }
@@ -253,8 +305,9 @@
         {stashRestore}
         onContinue={doContinue}
         onAbort={doAbort}
-        onReload={reloadContext}
+        onReload={() => reloadContext()}
         onDirtyChange={(d) => (dirty = d)}
+        onResolvedPathsChange={(s) => (resolvedPaths = s)}
       />
     {/key}
   {:else if !error}

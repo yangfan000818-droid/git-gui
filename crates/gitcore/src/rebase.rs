@@ -111,6 +111,8 @@ pub(crate) fn rebase_interactive(
         "-c",
         "rerere.enabled=true",
         "-c",
+        "rerere.autoUpdate=true",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
         "-i",

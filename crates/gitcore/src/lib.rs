@@ -176,6 +176,30 @@ impl Repo {
 
     /// 整文件对齐三路 diff(供 WebStorm 式三栏合并编辑器渲染)。
     pub fn merge_file_regions(&self, path: &Path) -> Result<Vec<MergeRegion>, Error> {
+        if let Some(cf) = conflict::classify_conflicts(self)?
+            .into_iter()
+            .find(|c| c.path == path)
+        {
+            match cf.kind {
+                ConflictKind::Submodule => {
+                    return Err(Error::Precondition(
+                        "子模块指针冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
+                    ));
+                }
+                ConflictKind::Symlink => {
+                    return Err(Error::Precondition(
+                        "符号链接冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
+                    ));
+                }
+                ConflictKind::Binary => {
+                    return Err(Error::Precondition(
+                        "二进制或非 UTF-8 文件无法按文本合并，请使用「接受您的/他们的」整文件取舍"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
         let v = conflict::three_versions(self, path)?;
         Ok(diff3::merge_regions(
             v.ours.as_deref().unwrap_or(""),
@@ -791,6 +815,19 @@ impl Repo {
     /// 脏工作区智能检出远程分支(smart checkout):自动 stash → checkout -b --track → 贴回。
     pub fn checkout_remote_autostash(&self, remote_branch: &str) -> Result<SwitchOutcome, Error> {
         branch::checkout_remote_autostash(self, remote_branch)
+    }
+
+    /// 跑 git 并保留原始 stdout 字节,非零不抛错。
+    pub(crate) fn git_checked_bytes(&self, args: &[&str]) -> Result<git::RawOutput, Error> {
+        git::run_checked_bytes(&self.workdir, args)
+    }
+
+    /// 持有进程内仓库级写锁执行闭包,避免跨文件并发冲突操作互相踩 index.lock。
+    pub(crate) fn with_write_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        git::with_repo_write_lock(&self.workdir, f)
     }
 
     // 跑一个必须成功的 git 子命令,非零退出 → Err。

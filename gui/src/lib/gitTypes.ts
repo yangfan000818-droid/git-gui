@@ -107,7 +107,16 @@ export interface StashRef {
 }
 
 export type ConflictKind =
-  "BothModified" | "ModifyDelete" | "DeleteModify" | "AddAdd" | "Binary";
+  | "BothModified"
+  | "ModifyDelete"
+  | "DeleteModify"
+  | "AddAdd"
+  | "Binary"
+  | "Submodule"
+  | "Symlink"
+  | "AddedByUs"
+  | "AddedByThem"
+  | "BothDeleted";
 export type IntegrationKind =
   "Merge" | "Rebase" | "CherryPick" | "Revert" | "None";
 

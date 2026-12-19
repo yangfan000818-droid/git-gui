@@ -217,14 +217,43 @@ fn lines(s: &str) -> Vec<&str> {
 
 /// 求 side 相对 base 的 LCS,返回长度 == base.len() 的映射:
 /// base 第 j 行若在 LCS 中被 side 保留则 Some(side 行下标),否则 None。
+/// 先裁剪相同前后缀缩小规模;中间区段过大时跳过 DP 防 OOM。
 fn lcs_map(side: &[&str], base: &[&str]) -> Vec<Option<usize>> {
+    const MAX_DP_CELLS: usize = 4_000_000;
     let n = side.len();
     let m = base.len();
-    // dp[i][j] = LCS(side[i..], base[j..]) 的长度。
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if side[i] == base[j] {
+    let mut map = vec![None; m];
+
+    // 剥离共同前缀。
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && side[prefix] == base[prefix] {
+        map[prefix] = Some(prefix);
+        prefix += 1;
+    }
+
+    // 剥离共同后缀(不与前缀重叠)。
+    let mut suffix = 0usize;
+    while suffix < n - prefix
+        && suffix < m - prefix
+        && side[n - 1 - suffix] == base[m - 1 - suffix]
+    {
+        map[m - 1 - suffix] = Some(n - 1 - suffix);
+        suffix += 1;
+    }
+
+    let sn = n - prefix - suffix;
+    let bm = m - prefix - suffix;
+    if sn == 0 || bm == 0 || sn.saturating_mul(bm) > MAX_DP_CELLS {
+        return map;
+    }
+
+    let ms = &side[prefix..prefix + sn];
+    let mb = &base[prefix..prefix + bm];
+    // dp[i][j] = LCS(ms[i..], mb[j..]) 的长度。
+    let mut dp = vec![vec![0u32; bm + 1]; sn + 1];
+    for i in (0..sn).rev() {
+        for j in (0..bm).rev() {
+            dp[i][j] = if ms[i] == mb[j] {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -232,11 +261,10 @@ fn lcs_map(side: &[&str], base: &[&str]) -> Vec<Option<usize>> {
         }
     }
     // 回溯:沿 LCS 记录 base 行 -> side 行(i、j 同步单调推进)。
-    let mut map = vec![None; m];
     let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if side[i] == base[j] {
-            map[j] = Some(i);
+    while i < sn && j < bm {
+        if ms[i] == mb[j] {
+            map[prefix + j] = Some(prefix + i);
             i += 1;
             j += 1;
         } else if dp[i + 1][j] >= dp[i][j + 1] {
@@ -464,5 +492,41 @@ mod tests {
             vec![RegionKind::OursOnly, RegionKind::Unchanged]
         );
         assert_eq!(rs[0].ours, vec!["A\n", "B\n"]);
+    }
+
+    #[test]
+    fn regions_large_file_prefix_suffix_trim_fast_and_exact() {
+        let mut base = String::new();
+        for i in 0..10_000 {
+            base.push_str(&format!("line {i}\n"));
+        }
+        let ours = base.replace("line 5000\n", "ours 5000\n");
+        let theirs = base.replace("line 5000\n", "theirs 5000\n");
+        let rs = merge_regions(&ours, &base, &theirs);
+        assert_eq!(
+            kinds(&rs),
+            vec![
+                RegionKind::Unchanged,
+                RegionKind::Conflict,
+                RegionKind::Unchanged
+            ]
+        );
+        assert_eq!(rs[1].ours, vec!["ours 5000\n"]);
+        assert_eq!(rs[1].theirs, vec!["theirs 5000\n"]);
+    }
+
+    #[test]
+    fn regions_huge_rewrite_hits_dp_cap_without_oom() {
+        let mut base = String::new();
+        let mut ours = String::new();
+        let mut theirs = String::new();
+        for i in 0..5_000 {
+            base.push_str(&format!("b{i}\n"));
+            ours.push_str(&format!("o{i}\n"));
+            theirs.push_str(&format!("t{i}\n"));
+        }
+        let rs = merge_regions(&ours, &base, &theirs);
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].kind, RegionKind::Conflict);
     }
 }
