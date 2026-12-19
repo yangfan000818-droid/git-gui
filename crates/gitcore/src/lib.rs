@@ -44,7 +44,7 @@ pub use conflict::{conflicted_files, three_versions, ConflictFile, ConflictKind,
 pub use diff::DiffOptions;
 pub use diff3::{MergeRegion, RegionKind};
 pub use error::{Error, AUTH_CANCELLED_MARKER};
-pub use git::{set_process_env, CancelToken, Progress};
+pub use git::{set_process_env, set_terminal_mode, CancelToken, Progress};
 pub use hunk::{DiffLine, FileDiff, Hunk, LineKind};
 pub use log::{
     log_roots, log_roots_topology, BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog,
@@ -69,7 +69,7 @@ pub use update::{
     ConflictState, IntegrationKind, IntegrationStrategy, PendingConflicts, SubmoduleUpdate,
     UpdateOptions, UpdateOutcome,
 };
-pub use workspace::{discover_project, Project};
+pub use workspace::{discover_project, load_workspace, Project, WorkspaceRepo, WorkspaceSnapshot};
 
 /// 一个 git 工作区的句柄;所有操作相对它执行。
 #[derive(Debug, Clone)]

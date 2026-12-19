@@ -132,15 +132,25 @@ jobs:
           npm ci
           npx tauri build --ci
 
+      - name: Build & package CLI
+        shell: bash
+        run: |
+          cargo build --release -p gitsail-cli
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            tar -czf target/release/gitsail-cli-aarch64-apple-darwin.tar.gz -C target/release gs
+          else
+            pwsh -Command "Compress-Archive -Force -Path target/release/gs.exe -DestinationPath target/release/gitsail-cli-x86_64-pc-windows-msvc.zip"
+          fi
+
       # ── 上传到 Release(Release 已由 release job 创建,这里只传文件、不动正文) ──
       - name: Upload to Release
         shell: bash
         run: |
           TAG=${GITHUB_REF#refs/tags/}
           if [ "$RUNNER_OS" = "macOS" ]; then
-            gh release upload "$TAG" target/release/bundle/dmg/*.dmg --clobber
+            gh release upload "$TAG" target/release/bundle/dmg/*.dmg target/release/gitsail-cli-aarch64-apple-darwin.tar.gz --clobber
           else
-            gh release upload "$TAG" target/release/bundle/nsis/*.exe --clobber
+            gh release upload "$TAG" target/release/bundle/nsis/*.exe target/release/gitsail-cli-x86_64-pc-windows-msvc.zip --clobber
           fi
         env:
           GH_TOKEN: ${{ github.token }}

@@ -3306,3 +3306,97 @@ fn merged_topology_incremental_windows_stable() {
 
     cleanup(&[&main, &sub]);
 }
+
+#[test]
+fn load_workspace_expands_single_and_multi_root_trees() {
+    let base = unique_dir("load-workspace");
+    let dep = init_repo("load-ws-dep");
+    let module = init_repo("load-ws-module");
+    write(&dep, "d.txt", "v1");
+    commit_all(&dep, "dep init");
+    let add_submodule = |parent: &PathBuf, source: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                path,
+            ],
+        );
+        commit_all(parent, "add sub");
+    };
+    add_submodule(&module, &dep, "nested-dep");
+    let app = base.join("app");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["config", "user.email", "t@t"]);
+    git(&app, &["config", "user.name", "t"]);
+    add_submodule(&app, &module, "libs/mod");
+    git(&docs, &["init", "-q", "-b", "main"]);
+    git(&docs, &["config", "user.email", "t@t"]);
+    git(&docs, &["config", "user.name", "t"]);
+    write(&docs, "README.md", "hi");
+    commit_all(&docs, "docs init");
+
+    // 1) 单仓展开: 未初始化嵌套子模块保留顺序与状态
+    let single = gitcore::load_workspace(&app).unwrap();
+    assert!(!single.is_workspace());
+    assert_eq!(single.repos.len(), 3);
+    assert!(single.repos[0].is_main);
+    assert_eq!(single.repos[0].depth, 0);
+    assert!(single.repos[0].is_initialized());
+    assert_eq!(single.repos[1].label, "libs/mod");
+    assert!(!single.repos[1].is_main);
+    assert_eq!(single.repos[1].depth, 1);
+    assert_eq!(
+        single.repos[1]
+            .parent_path
+            .as_deref()
+            .map(|p| p.canonicalize().unwrap()),
+        Some(app.canonicalize().unwrap())
+    );
+    assert_eq!(
+        single.repos[1].sub_rel_path.as_deref(),
+        Some(Path::new("libs/mod"))
+    );
+    assert!(single.repos[1].is_initialized());
+    assert_eq!(single.repos[2].label, "libs/mod/nested-dep");
+    assert_eq!(single.repos[2].depth, 2);
+    assert!(!single.repos[2].is_initialized());
+    assert!(single.repos[2].is_available());
+
+    // 初始化嵌套子模块后再次展开: 全部已初始化
+    git(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    let single_inited = gitcore::load_workspace(&app).unwrap();
+    assert!(single_inited.repos.iter().all(|r| r.is_initialized()));
+
+    // 2) 多仓展开: 按根仓顺序 DFS 展开, 所有节点 is_main == false
+    let multi = gitcore::load_workspace(&base).unwrap();
+    assert!(multi.is_workspace());
+    let labels: Vec<&str> = multi.repos.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["app", "app/libs/mod", "app/libs/mod/nested-dep", "docs"]
+    );
+    assert!(multi.repos.iter().all(|r| !r.is_main));
+    let depths: Vec<usize> = multi.repos.iter().map(|r| r.depth).collect();
+    assert_eq!(depths, vec![0, 1, 2, 0]);
+
+    cleanup(&[&base, &dep, &module]);
+}

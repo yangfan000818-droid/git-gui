@@ -16,6 +16,7 @@ cargo workspace,同一核心库接两种前端:
 | 成员                        | 职责                                                                    |
 | --------------------------- | ----------------------------------------------------------------------- |
 | `crates/gitcore`            | UI 无关的 git 编排核心库(spawn git CLI + plumbing 命令,**零外部依赖**)  |
+| `crates/gitsail-cli`        | **命令行工具 `gs`**:复用 `gitcore`,提供更新 / 全部更新 / 推送 / 全部推送及冲突续跑 |
 | `gui/`(`src` + `src-tauri`) | **桌面应用**:SvelteKit 前端 + Tauri 2 后端(Rust 命令直接调用 `gitcore`) |
 
 设计理念:git 编排逻辑全部沉到 `gitcore`,前端只负责呈现与交互。换前端不改核心,核心零依赖、可单测。
@@ -73,9 +74,25 @@ cd gui && npm install && npm run tauri dev
 # 桌面 GUI(打包发布版)
 cd gui && npm run tauri build
 
+# 安装命令行工具 gs（默认读取桌面端 settings.json，无则 Merge + 忽略空白 + 自动更新后推送）
+cargo install --path crates/gitsail-cli
+
 # 跑全部测试
 cargo test --workspace
 ```
+
+### 命令行工具 `gs`
+
+```bash
+gs update [--merge | --rebase] [--no-ignore-whitespace] [--recurse-submodules] [path]   # 别名: u
+gs update-all [--merge | --rebase] [--no-ignore-whitespace] [path]                      # 别名: ua
+gs push [-f|--force-with-lease] [-y|--yes] [--dry-run] [--auto-update|--no-auto-update|--ask] [path]  # 别名: p
+gs push-all [-y|--yes] [--auto-update|--no-auto-update|--ask] [path]                   # 别名: pa
+gs continue [path]                                                                     # 别名: c
+gs abort [path]                                                                        # 别名: a
+```
+
+退出码：`0` 成功，`1` 失败，`2` 存在需处理的冲突。可通过 `GITSAIL_SETTINGS_PATH` 指定 `settings.json` 路径。
 
 ## 多仓库配置
 

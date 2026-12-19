@@ -1,4 +1,4 @@
-use crate::{git, Error, RepoConfig};
+use crate::{git, Error, Repo, RepoConfig, RepoStatus, SubmoduleStatus};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,8 +11,164 @@ pub struct Project {
     pub warnings: Vec<String>,
 }
 
+/// 展开后的工作区仓库节点(根仓或子模块,父仓严格排在子模块前)。
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct WorkspaceRepo {
+    pub path: PathBuf,
+    pub label: String,
+    pub is_main: bool,
+    pub parent_path: Option<PathBuf>,
+    pub sub_rel_path: Option<PathBuf>,
+    pub sub_status: Option<SubmoduleStatus>,
+    pub depth: usize,
+    pub branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl WorkspaceRepo {
+    /// 是否已初始化且可读取(排除未初始化与不可用子模块)。
+    pub fn is_initialized(&self) -> bool {
+        !matches!(
+            self.sub_status,
+            Some(SubmoduleStatus::Uninitialized) | Some(SubmoduleStatus::Unavailable)
+        )
+    }
+
+    /// 是否可纳入更新流程(未初始化子模块可 init,仅排除不可用子模块)。
+    pub fn is_available(&self) -> bool {
+        self.sub_status != Some(SubmoduleStatus::Unavailable)
+    }
+}
+
+/// 工作区完整展开快照:项目发现结果 + 扁平化仓库树 + 告警列表。
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct WorkspaceSnapshot {
+    pub project: Project,
+    pub repos: Vec<WorkspaceRepo>,
+    pub warnings: Vec<String>,
+}
+
+impl WorkspaceSnapshot {
+    /// 是否为包含多个独立根仓库的工作区。
+    pub fn is_workspace(&self) -> bool {
+        !self.project.roots.is_empty()
+    }
+}
+
 const MAX_DEPTH: usize = 4;
 const MAX_DIRS: usize = 4096;
+
+/// 发现项目并按 DFS 顺序展开所有根仓及其子模块(父仓严格排在子模块前)。
+pub fn load_workspace(path: &Path) -> Result<WorkspaceSnapshot, Error> {
+    let project = discover_project(path)?;
+    let single = project.roots.is_empty();
+    let roots = if single {
+        vec![RepoConfig {
+            name: repo_label(&project.path),
+            path: project.path.clone(),
+        }]
+    } else {
+        project.roots.clone()
+    };
+
+    let mut repos = Vec::new();
+    let mut warnings = Vec::new();
+    for root in roots {
+        match Repo::open(&root.path).and_then(|r| r.status()) {
+            Ok(snapshot) => {
+                expand_repo(
+                    &mut repos,
+                    &mut warnings,
+                    root.path,
+                    root.name,
+                    single,
+                    None,
+                    None,
+                    None,
+                    0,
+                    Some(&snapshot),
+                );
+            }
+            Err(e) => warnings.push(format!("{}：{e}", root.name)),
+        }
+    }
+
+    if single && repos.is_empty() {
+        return Err(Error::Precondition(warnings.join("\n")));
+    }
+
+    Ok(WorkspaceSnapshot {
+        project,
+        repos,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_repo(
+    repos: &mut Vec<WorkspaceRepo>,
+    warnings: &mut Vec<String>,
+    path: PathBuf,
+    label: String,
+    is_main: bool,
+    parent_path: Option<PathBuf>,
+    sub_rel_path: Option<PathBuf>,
+    sub_status: Option<SubmoduleStatus>,
+    depth: usize,
+    snapshot: Option<&RepoStatus>,
+) {
+    let (branch, ahead, behind) = match snapshot {
+        Some(s) => (s.branch.clone(), s.ahead, s.behind),
+        None => (None, 0, 0),
+    };
+    repos.push(WorkspaceRepo {
+        path: path.clone(),
+        label: label.clone(),
+        is_main,
+        parent_path,
+        sub_rel_path,
+        sub_status,
+        depth,
+        branch,
+        ahead,
+        behind,
+    });
+    if let Some(s) = snapshot {
+        for child in &s.submodules {
+            let child_rel = child.path.to_string_lossy();
+            let child_label = if is_main {
+                child_rel.into_owned()
+            } else {
+                format!("{label}/{child_rel}")
+            };
+            if let Some(ref w) = child.warning {
+                warnings.push(format!("{child_label}：{w}"));
+            }
+            expand_repo(
+                repos,
+                warnings,
+                path.join(&child.path),
+                child_label,
+                false,
+                Some(path.clone()),
+                Some(child.path.clone()),
+                Some(child.status.clone()),
+                depth + 1,
+                child.snapshot.as_ref(),
+            );
+        }
+    }
+}
+
+fn repo_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
 
 pub fn discover_project(path: &Path) -> Result<Project, Error> {
     if !path.is_dir() {

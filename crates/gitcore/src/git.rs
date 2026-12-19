@@ -8,6 +8,15 @@ use std::sync::{Arc, RwLock};
 /// 进程级附加环境变量,注入到之后每一次 git 调用(见 [`set_process_env`])。
 static PROCESS_ENV: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
+/// 进程级终端模式开关:默认 false(GUI 模式,禁用终端提示、Windows 下不弹黑框)。
+static TERMINAL_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 切换终端模式:CLI 宿主在交互终端下启用后,允许 git / ssh 提示凭据,
+/// 且 Windows 下不设 CREATE_NO_WINDOW 以继承当前控制台。默认 false(GUI 模式)。
+pub fn set_terminal_mode(enabled: bool) {
+    TERMINAL_MODE.store(enabled, Ordering::SeqCst);
+}
+
 /// 设置注入到每次 git 调用的附加环境变量(整体替换)。供宿主注入 askpass 等
 /// 进程级配置;gitcore 自身不关心其含义。
 pub fn set_process_env(vars: Vec<(String, String)>) {
@@ -22,9 +31,10 @@ pub fn set_process_env(vars: Vec<(String, String)>) {
 ///   不在启动 GUI 的终端上挂起等输入(askpass 优先于终端提示,不受影响)。
 /// - Windows 预置 `CREATE_NO_WINDOW`,避免每次 spawn 闪黑框。
 fn git_command() -> Command {
+    let terminal = TERMINAL_MODE.load(Ordering::SeqCst);
     let mut cmd = Command::new("git");
     #[cfg(windows)]
-    {
+    if !terminal {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let _ = cmd.creation_flags(CREATE_NO_WINDOW);
@@ -34,8 +44,10 @@ fn git_command() -> Command {
         "core.quotepath=false",
         "-c",
         "log.showSignature=false",
-    ])
-    .env("GIT_TERMINAL_PROMPT", "0");
+    ]);
+    if !terminal {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
     for (k, v) in PROCESS_ENV.read().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env(k, v);
     }

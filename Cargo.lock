@@ -1402,6 +1402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gitsail-cli"
+version = "1.6.0"
+dependencies = [
+ "dirs",
+ "gitcore",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glib"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
