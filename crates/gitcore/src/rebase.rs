@@ -125,8 +125,7 @@ pub(crate) fn rebase_interactive(
         return Ok(UpdateOutcome::Resolved);
     }
 
-    // 非零退出:可能是某个提交冲突暂停。先让 rerere 重放已知解法。
-    crate::update::auto_resolve_rerere(repo)?;
+    // rerere.autoUpdate 已暂存成功重放的文件，索引中余下的冲突交给用户。
     let files = crate::conflict::conflicted_files(repo)?;
     if !files.is_empty() {
         return Ok(UpdateOutcome::Conflicted {

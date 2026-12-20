@@ -10,17 +10,25 @@
   import MergeEditor from "$lib/MergeEditor.svelte";
   import {
     canUndoKind,
+    displayConflictKind,
     isContentKind,
+    localIsTheirs,
     resolveCommandFor,
   } from "$lib/conflictState";
-  import type { ConflictFile, ConflictKind, StashRef } from "$lib/gitTypes";
+  import type {
+    ConflictFile,
+    ConflictKind,
+    IntegrationKind,
+    StashRef,
+  } from "$lib/gitTypes";
 
   let {
     path,
     conflictFiles,
-    autostash: _autostash = null,
+    autostash = null,
     initialFile,
-    stashRestore = false,
+    integrationKind,
+    restoreWarning,
     onContinue,
     onAbort,
     onReload,
@@ -32,7 +40,8 @@
     conflictFiles: ConflictFile[];
     autostash?: StashRef | null;
     initialFile?: string; // 打开时定位到的文件
-    stashRestore?: boolean; // true=stash 还原冲突,仅影响文案
+    integrationKind: IntegrationKind;
+    restoreWarning?: string | null;
     onContinue: () => Promise<void>;
     onAbort: () => Promise<void>;
     // 重新探测冲突态(外部改动后手动刷新);宿主负责未写入取舍的确认。
@@ -44,6 +53,28 @@
     // 清单操作、编辑器写入和确认共用,宿主切换上下文前也要检查。
     opBusy?: boolean;
   } = $props();
+
+  let stashRestore = $derived(integrationKind === "None");
+  let canAbort = $derived(
+    !stashRestore || !!autostash || conflictFiles.length > 0,
+  );
+  let reversed = $derived(localIsTheirs(integrationKind, !!autostash));
+  let localLabel = $derived(
+    integrationKind === "Rebase"
+      ? "本地提交"
+      : reversed
+        ? "本地储藏"
+        : stashRestore
+          ? "当前工作区"
+          : "本地",
+  );
+  let incomingLabel = $derived(
+    integrationKind === "Rebase"
+      ? "变基目标"
+      : reversed
+        ? "更新后版本"
+        : "传入",
+  );
 
   interface FileState {
     path: string;
@@ -130,7 +161,7 @@
 
   type Cell = { text: string; tone: "mod" | "del" | "add" };
   function statuses(k: ConflictKind): { yours: Cell; theirs: Cell } {
-    switch (k) {
+    switch (displayConflictKind(k, reversed)) {
       case "ModifyDelete":
         return {
           yours: { text: "已修改", tone: "mod" },
@@ -208,7 +239,7 @@
   ): Promise<boolean> {
     const fs = fileStates[i];
     if (!fs || fs.written || fs.resolving) return false;
-    const { cmd, extra } = resolveCommandFor(fs.kind, side);
+    const { cmd, extra } = resolveCommandFor(fs.kind, side, reversed);
     fs.resolving = true;
     try {
       await invoke(cmd, { path, filePath: fs.path, ...extra });
@@ -282,7 +313,7 @@
     }
     opBusy = true;
     try {
-      const label = side === "yours" ? "您的(本地)" : "他们的(传入)";
+      const label = side === "yours" ? localLabel : incomingLabel;
       const ok = await ask(
         `对选中的 ${idxs.length} 个文件统一接受${label}更改?\n这会用整份文件覆盖取舍结果;选错了可以逐个「撤销解决」重来(改/删/单侧类除外)。`,
         { title: "批量解决", kind: "warning" },
@@ -390,7 +421,7 @@
     }
   }
   async function runAbort() {
-    if (anyBusy) return;
+    if (anyBusy || !canAbort) return;
     finishing = true;
     try {
       await onAbort();
@@ -474,6 +505,9 @@
         <MergeEditor
           {path}
           file={currentFile.path}
+          {reversed}
+          {localLabel}
+          {incomingLabel}
           bind:busy={opBusy}
           onWritten={onEditorWritten}
           onDirtyChange={(d) => (editorDirty = d)}
@@ -486,11 +520,15 @@
       <h2 class="cf-title">冲突</h2>
       <p class="cf-sub">
         {#if fileStates.length === 0}
-          没有待解决的冲突文件(已在别处解决完),但整合尚未收尾。请点下方{stashRestore
+          冲突文件已全部处理。请点下方{stashRestore
             ? "「完成还原」"
             : "「继续整合」"}。
+        {:else if stashRestore && autostash}
+          还原时发生冲突。左侧是本地储藏，右侧是更新后的版本。
         {:else if stashRestore}
-          还原暂存改动时检测到冲突。请先解决这些冲突,再完成还原。
+          工作区有未合并的文件。左侧是当前工作区，右侧是正在应用的版本。
+        {:else if integrationKind === "Rebase"}
+          变基时发生冲突。左侧是正在重放的本地提交，右侧是变基目标。
         {:else}
           检测到合并冲突。请先解决这些冲突,然后再继续。
         {/if}
@@ -523,8 +561,8 @@
       <div class="cf-table">
         <div class="cf-row cf-row-head">
           <span class="cf-c-name">名称</span>
-          <span class="cf-c-st">您的更改 (本地)</span>
-          <span class="cf-c-st">他人的更改 (传入)</span>
+          <span class="cf-c-st">您的更改 ({localLabel})</span>
+          <span class="cf-c-st">他人的更改 ({incomingLabel})</span>
         </div>
         <div class="cf-body">
           {#if fileStates.length === 0}
@@ -670,14 +708,16 @@
         disabled={!allWritten || anyBusy}
         onclick={runContinue}
         title={stashRestore
-          ? "所有冲突已解决后,完成还原(改动留在工作区,丢弃 stash)"
+          ? restoreWarning || !autostash
+            ? "完成还原并保留 stash"
+            : "完成还原并清理本次自动储藏"
           : "所有冲突文件已解决后,完成本次整合"}
       >
         {finishing ? "处理中…" : stashRestore ? "完成还原" : "继续整合"}
       </button>
       <button
         class="btn-danger"
-        disabled={anyBusy}
+        disabled={anyBusy || !canAbort}
         onclick={runAbort}
         title={stashRestore
           ? "放弃还原,回到整合后状态(改动保留在 stash)"

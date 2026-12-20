@@ -129,6 +129,7 @@ export interface ConflictState {
   kind: IntegrationKind;
   files: ConflictFile[];
   autostash: StashRef | null;
+  restore_warning?: string | null;
 }
 
 export interface BranchDiff {

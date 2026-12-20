@@ -280,10 +280,22 @@ pub enum Side {
     Theirs,
 }
 
+// 与整文件选边一样，在持锁后复查索引，避免旧窗口覆盖已经解决的路径。
+fn unmerged_path(repo: &Repo, path: &Path) -> Result<String, Error> {
+    let p = path_str(path)?;
+    if file_stages(repo, &p, "-u")?.iter().all(Option::is_none) {
+        return Err(Error::Precondition(format!(
+            "「{p}」已无未解决的冲突，请刷新冲突列表"
+        )));
+    }
+    Ok(p)
+}
+
 /// 保留工作区中现有的文件版本并标记已解决
 /// (modify/delete 保留本地改动、delete/modify 保留对方改动)。
 pub(crate) fn resolve_keep(repo: &Repo, path: &Path) -> Result<(), Error> {
     repo.with_write_lock(|| {
+        let p = unmerged_path(repo, path)?;
         let abs = repo.workdir().join(path);
         if abs.symlink_metadata().is_err() {
             return Err(Error::Precondition(format!(
@@ -291,7 +303,7 @@ pub(crate) fn resolve_keep(repo: &Repo, path: &Path) -> Result<(), Error> {
                 path.display()
             )));
         }
-        repo.git(&["--literal-pathspecs", "add", "--", &path_str(path)?])?;
+        repo.git(&["--literal-pathspecs", "add", "--", &p])?;
         Ok(())
     })
 }
@@ -299,7 +311,7 @@ pub(crate) fn resolve_keep(repo: &Repo, path: &Path) -> Result<(), Error> {
 /// 接受删除:从工作区与索引移除该文件(标记冲突已解决)。
 pub(crate) fn resolve_remove(repo: &Repo, path: &Path) -> Result<(), Error> {
     repo.with_write_lock(|| {
-        let p = path_str(path)?;
+        let p = unmerged_path(repo, path)?;
         let out = repo.git_checked(&["--literal-pathspecs", "rm", "-f", "--", &p])?;
         if !out.success {
             // 双方删除(DD)或工作区/索引已无匹配条目时,回退 update-index --force-remove 清掉冲突 stage。

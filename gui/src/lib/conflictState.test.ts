@@ -3,7 +3,10 @@ import {
   canUndoKind,
   classifyContinueOutcome,
   detectStaleReason,
+  displayConflictKind,
+  hasPendingConflict,
   isContentKind,
+  localIsTheirs,
   resolveCommandFor,
 } from "./conflictState";
 import type { ConflictKind, ConflictState } from "./gitTypes";
@@ -20,6 +23,20 @@ const ALL_KINDS: ConflictKind[] = [
   "AddedByThem",
   "BothDeleted",
 ];
+
+describe("hasPendingConflict", () => {
+  it("解决最后一个文件后仍可重新打开整合或自动还原", () => {
+    const idle: ConflictState = { kind: "None", files: [], autostash: null };
+    expect(hasPendingConflict(idle)).toBe(false);
+    expect(hasPendingConflict({ ...idle, kind: "Merge" })).toBe(true);
+    expect(hasPendingConflict({ ...idle, autostash: { label: "wip" } })).toBe(
+      true,
+    );
+    expect(
+      hasPendingConflict({ ...idle, files: [{ path: "a", kind: "AddAdd" }] }),
+    ).toBe(true);
+  });
+});
 
 describe("isContentKind / canUndoKind", () => {
   it("仅 BothModified 与 AddAdd 可三栏逐块合并", () => {
@@ -71,6 +88,30 @@ describe("resolveCommandFor", () => {
     expect(resolveCommandFor("BothDeleted", "theirs").cmd).toBe(
       "resolve_conflict_remove",
     );
+  });
+
+  it("变基和自动还原时本地版本在 stage 3，其他整合仍取 stage 2", () => {
+    expect(localIsTheirs("Rebase", false)).toBe(true);
+    expect(localIsTheirs("Rebase", true)).toBe(true);
+    expect(localIsTheirs("None", true)).toBe(true);
+    expect(localIsTheirs("None", false)).toBe(false);
+    for (const kind of ["Merge", "CherryPick", "Revert"] as const) {
+      expect(localIsTheirs(kind, true)).toBe(false);
+    }
+  });
+
+  it("反向展示与整文件命令一致，覆盖单侧新增、删除和二进制文件", () => {
+    expect(displayConflictKind("ModifyDelete", true)).toBe("DeleteModify");
+    expect(displayConflictKind("AddedByThem", true)).toBe("AddedByUs");
+    for (const k of ALL_KINDS) {
+      expect(resolveCommandFor(k, "yours", true)).toEqual(
+        resolveCommandFor(k, "theirs"),
+      );
+      expect(resolveCommandFor(k, "theirs", true)).toEqual(
+        resolveCommandFor(k, "yours"),
+      );
+      expect(displayConflictKind(displayConflictKind(k, true), true)).toBe(k);
+    }
   });
 });
 

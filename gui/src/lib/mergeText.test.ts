@@ -6,6 +6,7 @@ import {
   nlTerm,
   regionResultText,
   splitLines,
+  swapRegionSides,
   type MergeRegion,
 } from "./mergeText";
 
@@ -75,6 +76,14 @@ describe("regionResultText", () => {
 });
 
 describe("mergeResult", () => {
+  it("保留末段手工编辑的换行选择，切换到整文件模式时结果一致", () => {
+    const regions = [conflict(["o"], ["t"]), conflict(["deleted"], [])];
+    for (const value of ["final", "final\n"]) {
+      expect(mergeResult(regions, ["edited", "right"], [value])).toBe(value);
+      expect(manualDraft(regions, ["edited", "right"], [value])).toBe(value);
+    }
+  });
+
   // 回归 cdb5187:块内手动编辑删掉末尾换行后,下一段整段粘到这一行末尾。
   it("编辑块末尾缺换行时,下一段不粘到同一行", () => {
     const regions = [
@@ -97,6 +106,35 @@ describe("mergeResult", () => {
     ];
     expect(mergeResult(regions, ["applied", "right", "applied"], [])).toBe(
       "head\nt\ntail\n",
+    );
+  });
+});
+
+describe("swapRegionSides", () => {
+  it("变基时交换左右版本并同步单边区域类型", () => {
+    const regions: MergeRegion[] = [
+      { kind: "OursOnly", ours: ["target\n"], base: ["b\n"], theirs: ["b\n"] },
+      { kind: "TheirsOnly", ours: ["b\n"], base: ["b\n"], theirs: ["local\n"] },
+      conflict(["target conflict\n"], ["local conflict\n"]),
+    ];
+    const displayed = swapRegionSides(regions);
+    expect(displayed).toEqual([
+      {
+        kind: "TheirsOnly",
+        ours: ["b\n"],
+        base: ["b\n"],
+        theirs: ["target\n"],
+      },
+      { kind: "OursOnly", ours: ["local\n"], base: ["b\n"], theirs: ["b\n"] },
+      conflict(["local conflict\n"], ["target conflict\n"]),
+    ]);
+    expect(mergeResult(displayed, ["applied", "applied", "left"], [])).toBe(
+      "target\nlocal\nlocal conflict\n",
+    );
+    expect(
+      manualDraft(displayed, ["applied", "applied", "undecided"], [], true),
+    ).toContain(
+      "<<<<<<< theirs\nlocal conflict\n||||||| base\n=======\ntarget conflict\n>>>>>>> ours\n",
     );
   });
 });

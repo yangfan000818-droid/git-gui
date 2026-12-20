@@ -12,6 +12,7 @@
     nlTerm,
     regionResultText as buildRegionText,
     splitLines,
+    swapRegionSides,
     type Decision,
     type MergeRegion,
     type RegionKind,
@@ -20,12 +21,18 @@
   let {
     path,
     file,
+    reversed,
+    localLabel,
+    incomingLabel,
     busy = $bindable(false),
     onWritten,
     onDirtyChange,
   }: {
     path: string;
     file: string;
+    reversed: boolean;
+    localLabel: string;
+    incomingLabel: string;
     busy?: boolean;
     onWritten: (writtenPath: string) => void;
     onDirtyChange?: (dirty: boolean) => void;
@@ -43,7 +50,7 @@
   // 有未写入的取舍变更(用于离开前确认,防丢决策状态)。
   let dirty = $state(false);
   // 各 region 的 DOM 元素,供冲突导航滚动定位。
-  let regionEls: HTMLElement[] = [];
+  let regionEls = $state<(HTMLElement | null)[]>([]);
   let focusIdx = $state(-1);
 
   function markDirty() {
@@ -64,11 +71,11 @@
         // stage 已清(已解决)或无可解析区域 → 退回整文件手动编辑。
         await enterManual();
       } else {
-        regions = rs;
-        decisions = rs.map((r) =>
+        regions = reversed ? swapRegionSides(rs) : rs;
+        decisions = regions.map((r) =>
           r.kind === "Conflict" ? "undecided" : "applied",
         );
-        edited = rs.map(() => "");
+        edited = regions.map(() => "");
       }
     } catch (e) {
       loadError = true;
@@ -167,7 +174,7 @@
   function startEdit(i: number) {
     if (decisions[i] === "edited") return;
     const r = regions[i];
-    edited[i] = nlTerm(r.ours.join("")) + nlTerm(r.theirs.join(""));
+    edited[i] = nlTerm(r.ours.join("")) + r.theirs.join("");
     decisions[i] = "edited";
     markDirty();
   }
@@ -385,7 +392,7 @@
 
   // 未决冲突块回写成 zdiff3 标记(write 会拦住带标记的文本,逼你处理完再写)。
   function manualDraft(): string {
-    return buildManualDraft(regions, decisions, edited);
+    return buildManualDraft(regions, decisions, edited, reversed);
   }
 
   // 进入手动编辑时的初始文本,用于判断要不要拦"返回三栏"。
@@ -574,11 +581,15 @@
     <!-- ── 主体:粘顶表头 + 每区域一行 5 列网格(ours │中缝│ 结果 │中缝│ theirs) ── -->
     <div class="me-body">
       <div class="me-heads">
-        <div class="me-head head-ours">OURS · 本地</div>
+        <div class="me-head head-ours">
+          {reversed ? "THEIRS" : "OURS"} · {localLabel}
+        </div>
         <div class="me-gut"></div>
         <div class="me-head head-result">结果</div>
         <div class="me-gut"></div>
-        <div class="me-head head-theirs">THEIRS · 对方</div>
+        <div class="me-head head-theirs">
+          {reversed ? "OURS" : "THEIRS"} · {incomingLabel}
+        </div>
       </div>
       {#each bands as band (band.i)}
         {@const editable =
@@ -628,7 +639,7 @@
               <button
                 class="chev chev-l"
                 class:on={band.decision === "left"}
-                title="采用左侧(ours)"
+                title={"采用左侧（" + localLabel + "）"}
                 onclick={() => setDecision(band.i, "left")}>»</button
               >
               <button
@@ -723,7 +734,7 @@
               <button
                 class="chev chev-r"
                 class:on={band.decision === "right"}
-                title="采用右侧(theirs)"
+                title={"采用右侧（" + incomingLabel + "）"}
                 onclick={() => setDecision(band.i, "right")}>«</button
               >
               <button

@@ -24,6 +24,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// gitcore 创建的 autostash 标签前缀(用于扫描识别)。
 const AUTOSTASH_TAG: &str = "gitcore-autostash:";
+const TRACKED_TAG: &str = "gitcore-autostash:v2-";
+const PENDING: &str = "pending:";
+const RESTORING: &str = "restoring\n";
 
 /// 生成进程内唯一的 autostash 标签(pid + 纳秒时间戳 + 单调计数),避免同进程多次创建碰撞。
 pub(crate) fn autostash_label() -> String {
@@ -33,7 +36,7 @@ pub(crate) fn autostash_label() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{AUTOSTASH_TAG}{}-{nanos}-{seq}", std::process::id())
+    format!("{TRACKED_TAG}{}-{nanos}-{seq}", std::process::id())
 }
 
 /// 从 stash subject 中提取完整的 `gitcore-autostash:...` 标签。
@@ -44,76 +47,221 @@ pub(crate) fn extract_autostash_label(subject: &str) -> Option<&str> {
     Some(token)
 }
 
+// refs/stash 由所有工作树共享，stash@{N} 会随新储藏移动。用对象 ID 关联本工作树的记录。
+struct AutoEntry {
+    label: String,
+    reff: String,
+    oid: String,
+}
+
+fn autostashes(repo: &Repo) -> Result<Vec<AutoEntry>, Error> {
+    let list = repo.git(&["stash", "list", "--format=%gd%x00%H%x00%gs"])?;
+    Ok(list
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\0');
+            let reff = fields.next()?;
+            let oid = fields.next()?;
+            let label = extract_autostash_label(fields.next()?)?;
+            Some(AutoEntry {
+                label: label.into(),
+                reff: reff.into(),
+                oid: oid.into(),
+            })
+        })
+        .collect())
+}
+
+fn locate(repo: &Repo, label: &str) -> Result<Option<AutoEntry>, Error> {
+    let mut matches = autostashes(repo)?
+        .into_iter()
+        .filter(|entry| entry.label == label);
+    let entry = matches.next();
+    if matches.next().is_some() {
+        return Err(Error::Precondition(format!(
+            "存在多个同标签 autostash（{label}），请手动检查 git stash list 以免误删"
+        )));
+    }
+    Ok(entry)
+}
+
+fn record_dir(repo: &Repo) -> Result<PathBuf, Error> {
+    Ok(repo.git_directories()?.0.join("gitcore-autostash"))
+}
+
+impl AutoEntry {
+    fn record(&self, repo: &Repo, state: &str) -> Result<(), Error> {
+        let dir = record_dir(repo)?;
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!("{}.tmp", self.oid));
+        std::fs::write(&tmp, state)?;
+        std::fs::rename(tmp, dir.join(&self.oid))?;
+        Ok(())
+    }
+
+    fn read_record(&self, dir: &std::path::Path) -> Result<Option<String>, Error> {
+        match std::fs::read_to_string(dir.join(&self.oid)) {
+            Ok(record) => Ok(Some(record)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn forget(&self, repo: &Repo) -> Result<(), Error> {
+        let dir = record_dir(repo)?;
+        match std::fs::remove_file(dir.join(&self.oid)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        // 目录非空时还存在另一笔储藏。
+        let _ = std::fs::remove_dir(dir);
+        Ok(())
+    }
+}
+
 /// 工作区脏则 stash(含 untracked)并返回引用;干净返回 None。
 pub(crate) fn autostash_push(repo: &Repo, label: &str) -> Result<Option<StashRef>, Error> {
     if repo.git(&["status", "--porcelain"])?.trim().is_empty() {
         return Ok(None);
     }
     repo.git(&["stash", "push", "--include-untracked", "-m", label])?;
-    Ok(Some(StashRef {
-        label: label.to_string(),
-    }))
+    // 仅子模块工作树脏时 push 也能成功退出，但没有生成储藏。
+    let Some(entry) = locate(repo, label)? else {
+        return Ok(None);
+    };
+    Ok(Some(StashRef { label: entry.label }))
 }
 
-/// 按 label 定位并贴回;成功后 drop,冲突则保留 stash。
-///
-/// 用 `apply` + `drop` 而非 `pop`:失败时 stash 不会丢,用户改动有兜底。
-pub(crate) fn autostash_pop(repo: &Repo, stash: &StashRef) -> Result<PopResult, Error> {
-    let reff = locate(repo, &stash.label)?
-        .ok_or_else(|| Error::Precondition(format!("找不到 autostash: {}", stash.label)))?;
-
-    let applied = repo.git_checked(&["stash", "apply", &reff])?;
-    if applied.success {
-        repo.git(&["stash", "drop", &reff])?;
-        Ok(PopResult::Clean)
-    } else {
-        Ok(PopResult::Conflict(crate::conflict::conflicted_files(
-            repo,
-        )?))
-    }
-}
-
-/// 丢弃一个 autostash(按 label 定位);找不到则忽略(可能已被清理)。
-pub(crate) fn drop_autostash(repo: &Repo, stash: &StashRef) -> Result<(), Error> {
-    if let Some(reff) = locate(repo, &stash.label)? {
-        repo.git(&["stash", "drop", &reff])?;
-    }
-    Ok(())
-}
-
-/// 扫描 stash 列表,找回 gitcore 创建的 autostash(崩溃/中断后恢复用)。
-pub(crate) fn find_autostash(repo: &Repo) -> Result<Option<StashRef>, Error> {
-    let list = repo.git(&["stash", "list", "--format=%gs"])?;
-    for line in list.lines() {
-        if let Some(label) = extract_autostash_label(line) {
-            return Ok(Some(StashRef {
-                label: label.to_string(),
-            }));
+// 原生 abort 后再次合并同一分支，提交和路径都可能相同。用本次整合创建的
+// 状态文件区分两次操作。变基的 orig-head 在多次 --continue 期间保持稳定。
+fn pending_key(git_dir: &std::path::Path) -> Result<Option<String>, Error> {
+    for marker in [
+        "MERGE_HEAD",
+        "rebase-merge/orig-head",
+        "rebase-apply/orig-head",
+    ] {
+        let path = git_dir.join(marker);
+        if path.try_exists()? {
+            let modified = path
+                .metadata()?
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            return Ok(Some(format!("{PENDING}{marker}:{}", modified.as_nanos())));
         }
     }
     Ok(None)
 }
 
-// 在 stash 列表里按完整 label 精确查找形如 stash@{N} 的引用;多命中时报错避免误删。
-fn locate(repo: &Repo, label: &str) -> Result<Option<String>, Error> {
-    let expected = extract_autostash_label(label).unwrap_or_else(|| label.trim());
-    let list = repo.git(&["stash", "list", "--format=%gd%x00%gs"])?;
-    let mut matches = Vec::new();
-    for line in list.lines() {
-        let Some((reff, subject)) = line.split_once('\0') else {
-            continue;
-        };
-        if extract_autostash_label(subject) == Some(expected) {
-            matches.push(reff.to_string());
+pub(crate) fn record_integration(repo: &Repo, stash: Option<&StashRef>) -> Result<(), Error> {
+    let Some(stash) = stash else { return Ok(()) };
+    let entry = locate(repo, &stash.label)?
+        .ok_or_else(|| Error::Precondition(format!("找不到 autostash: {}", stash.label)))?;
+    let key = pending_key(&repo.git_directories()?.0)?.ok_or_else(|| {
+        Error::Precondition(format!(
+            "整合状态已变化，改动已保留在 stash「{}」",
+            stash.label
+        ))
+    })?;
+    entry.record(repo, &key)
+}
+
+pub(crate) fn check_integration(repo: &Repo, stash: Option<&StashRef>) -> Result<(), Error> {
+    if let Some(expected) = stash {
+        let current = find_autostash(repo, true)?.0;
+        if current.as_ref().map(|s| &s.label) != Some(&expected.label) {
+            return Err(Error::Precondition(
+                "自动储藏还原状态已变化，请刷新冲突列表".into(),
+            ));
         }
     }
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(matches.into_iter().next()),
-        _ => Err(Error::Precondition(format!(
-            "存在多个同标签 autostash（{expected}），请手动检查 git stash list 以免误删"
-        ))),
+    Ok(())
+}
+
+/// 用不可变的对象 ID 贴回，完成后再按唯一标签重新定位要删除的引用。
+pub(crate) fn autostash_pop(repo: &Repo, stash: &StashRef) -> Result<PopResult, Error> {
+    let entry = locate(repo, &stash.label)?
+        .ok_or_else(|| Error::Precondition(format!("找不到 autostash: {}", stash.label)))?;
+    let applied = repo.git_checked_env(&["stash", "apply", &entry.oid], &[("LC_ALL", "C")])?;
+    if applied.success {
+        if let Some(current) = locate(repo, &stash.label)? {
+            if current.oid == entry.oid {
+                repo.git(&["stash", "drop", &current.reff])?;
+            }
+        }
+        entry.forget(repo)?;
+        return Ok(PopResult::Clean);
     }
+    let files = crate::conflict::conflicted_files(repo)?;
+    if files.is_empty() {
+        entry.forget(repo)?;
+        return Err(Error::Precondition(format!(
+            "还原失败，改动已保留在 stash「{}」。{}",
+            stash.label,
+            applied.stderr.trim()
+        )));
+    }
+    // 例如文本冲突同时遇到未跟踪文件重名。解决索引冲突不足以恢复这些文件。
+    let warning = if applied
+        .stderr
+        .lines()
+        .any(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+    {
+        applied.stderr.trim()
+    } else {
+        ""
+    };
+    entry.record(repo, &format!("{RESTORING}{warning}"))?;
+    Ok(PopResult::Conflict(files))
+}
+
+/// 已完成或已放弃的记录不能再次清理。部分还原时只移除记录，保留原始备份。
+pub(crate) fn finish_autostash(repo: &Repo, stash: &StashRef, keep: bool) -> Result<(), Error> {
+    let Some(entry) = locate(repo, &stash.label)? else {
+        return Ok(());
+    };
+    let Some(record) = entry.read_record(&record_dir(repo)?)? else {
+        return Ok(());
+    };
+    if !keep && record == RESTORING {
+        repo.git(&["stash", "drop", &entry.reff])?;
+    }
+    entry.forget(repo)
+}
+
+/// 整合中查找尚未贴回的储藏，整合结束后只展示已确认的还原冲突。
+pub(crate) fn find_autostash(
+    repo: &Repo,
+    integrating: bool,
+) -> Result<(Option<StashRef>, Option<String>), Error> {
+    let (git_dir, _) = repo.git_directories()?;
+    let dir = git_dir.join("gitcore-autostash");
+    if !integrating && !dir.try_exists()? {
+        return Ok((None, None));
+    }
+    let key = if integrating {
+        pending_key(&git_dir)?
+    } else {
+        None
+    };
+    for entry in autostashes(repo)? {
+        let record = entry.read_record(&dir)?;
+        // 旧版没有工作树记录，仅在整合尚未结束时兼容旧标签。
+        let legacy = !entry.label.starts_with(TRACKED_TAG);
+        let warning = match record.as_deref() {
+            Some(state) if Some(state) == key.as_deref() => None,
+            None if key.is_some() && legacy => None,
+            Some(state) if !integrating => {
+                let Some(detail) = state.strip_prefix(RESTORING) else {
+                    continue;
+                };
+                (!detail.is_empty()).then(|| detail.to_owned())
+            }
+            _ => continue,
+        };
+        return Ok((Some(StashRef { label: entry.label }), warning));
+    }
+    Ok((None, None))
 }
 
 // ========== 手动 stash 管理 ==========
@@ -214,9 +362,15 @@ pub(crate) fn stash_pop(repo: &Repo, reff: &str) -> Result<PopResult, Error> {
     if out.success {
         Ok(PopResult::Clean)
     } else {
-        Ok(PopResult::Conflict(crate::conflict::conflicted_files(
-            repo,
-        )?))
+        let files = crate::conflict::conflicted_files(repo)?;
+        if files.is_empty() {
+            return Err(Error::Git {
+                args: vec!["stash".into(), "pop".into(), reff.into()],
+                code: out.code,
+                stderr: out.stderr,
+            });
+        }
+        Ok(PopResult::Conflict(files))
     }
 }
 

@@ -10,6 +10,38 @@ export function isContentKind(k: ConflictKind): boolean {
   return k === "BothModified" || k === "AddAdd";
 }
 
+// 自动储藏的最后一个文件写入后，仍需完成还原才能清理本次记录。
+export function hasPendingConflict(state: ConflictState): boolean {
+  return state.kind !== "None" || state.files.length > 0 || !!state.autostash;
+}
+
+// Git 的 stage 3 在变基时是正在重放的提交，在自动还原时是本地储藏。
+export function localIsTheirs(
+  integration: IntegrationKind,
+  hasAutostash: boolean,
+) {
+  return integration === "Rebase" || (integration === "None" && hasAutostash);
+}
+
+export function displayConflictKind(
+  kind: ConflictKind,
+  reversed: boolean,
+): ConflictKind {
+  if (!reversed) return kind;
+  switch (kind) {
+    case "ModifyDelete":
+      return "DeleteModify";
+    case "DeleteModify":
+      return "ModifyDelete";
+    case "AddedByUs":
+      return "AddedByThem";
+    case "AddedByThem":
+      return "AddedByUs";
+    default:
+      return kind;
+  }
+}
+
 // 能否撤销已解决:`checkout -m` 重放合并需要两侧版本都在。
 // 单侧修改/删除、仅单侧新增、双方删除类缺版本,git 无从重放。
 export function canUndoKind(k: ConflictKind): boolean {
@@ -26,7 +58,9 @@ export function canUndoKind(k: ConflictKind): boolean {
 export function resolveCommandFor(
   kind: ConflictKind,
   side: "yours" | "theirs",
+  reversed = false,
 ): { cmd: string; extra: Record<string, unknown> } {
+  const takeOurs = side === "yours" ? !reversed : reversed;
   switch (kind) {
     case "BothModified":
     case "AddAdd":
@@ -35,26 +69,20 @@ export function resolveCommandFor(
     case "Symlink":
       return {
         cmd: "resolve_conflict_take_side",
-        extra: { side: side === "yours" ? "Ours" : "Theirs" },
+        extra: { side: takeOurs ? "Ours" : "Theirs" },
       };
     case "ModifyDelete":
     case "AddedByUs":
-      // 本地保留 / 对方删(或仅本地新增):接受您的=保留;接受他们的=删除。
+      // 仅 stage 2 有文件。
       return {
-        cmd:
-          side === "yours"
-            ? "resolve_conflict_keep"
-            : "resolve_conflict_remove",
+        cmd: takeOurs ? "resolve_conflict_keep" : "resolve_conflict_remove",
         extra: {},
       };
     case "DeleteModify":
     case "AddedByThem":
-      // 本地删 / 对方改(或仅对方新增):接受您的=删除;接受他们的=保留。
+      // 仅 stage 3 有文件。
       return {
-        cmd:
-          side === "yours"
-            ? "resolve_conflict_remove"
-            : "resolve_conflict_keep",
+        cmd: takeOurs ? "resolve_conflict_remove" : "resolve_conflict_keep",
         extra: {},
       };
     case "BothDeleted":

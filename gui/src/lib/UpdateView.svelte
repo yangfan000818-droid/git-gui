@@ -3,6 +3,7 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
   import type { ConflictState } from "./gitTypes";
+  import { hasPendingConflict } from "./conflictState";
   import {
     updateTarget,
     type BranchUpdate,
@@ -461,7 +462,7 @@
         const pending = await invoke<ConflictState>("repo_conflict_state", {
           path,
         });
-        if (pending.kind !== "None" || pending.files.length > 0) {
+        if (hasPendingConflict(pending)) {
           conflictPath = path;
           resolvingSubIndex = null;
           await enterConflict(); // 交独立窗口解决
@@ -497,7 +498,7 @@
       const cs = await invoke<ConflictState>("repo_conflict_state", {
         path: conflictPath,
       });
-      if (cs.kind === "None" && cs.files.length === 0) {
+      if (!hasPendingConflict(cs)) {
         await onRefresh();
         reset();
         onClose();

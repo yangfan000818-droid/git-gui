@@ -29,6 +29,7 @@
   let initialFile = $state<string | undefined>(undefined);
   let files = $state<ConflictFile[]>([]);
   let autostash = $state<StashRef | null>(null);
+  let restoreWarning = $state<string | null>(null);
   let kind = $state<IntegrationKind>("None");
   let stashRestore = $derived(kind === "None");
   // 记录本窗口自身已解决的文件路径,供 probeStale 区分"自己刚解的"与"外部变动"。
@@ -179,6 +180,7 @@
       kind = cs.kind;
       files = cs.files;
       autostash = cs.autostash;
+      restoreWarning = cs.restore_warning ?? null;
       resolvedPaths = new Set();
       reloadKey++;
       ready = true;
@@ -266,15 +268,12 @@
         const outcome = classifyContinueOutcome(r);
         // 仍冲突 → 重载续解,不关窗。清空 initialFile,避免下一轮变基含同名文件时再次强跳编辑器。
         if (outcome.kind === "conflicted") {
-          const prevPaths = files.map((f) => f.path);
-          const unchanged =
-            outcome.files.length === prevPaths.length &&
-            outcome.files.every((f) => prevPaths.includes(f));
           await loadContext({ path, initial_file: null });
           if (!ready) return;
-          notice = unchanged
-            ? "git 认为这些文件仍未解决(可能被外部改动了),请重新处理后再继续。"
-            : `上一段整合已完成,下一个提交又产生了冲突,已载入新的 ${files.length} 个冲突文件。`;
+          notice =
+            kind === "Rebase"
+              ? `当前变基步骤有 ${files.length} 个冲突文件。不同提交可能修改同一文件，请按当前版本处理。`
+              : `已重新载入当前的 ${files.length} 个冲突文件，请解决后继续。`;
           return;
         }
         if (outcome.kind === "stash_restore_conflict") {
@@ -327,6 +326,11 @@
   {#if notice}
     <p class="cw-notice" role="status">{notice}</p>
   {/if}
+  {#if ready && !completed && restoreWarning}
+    <pre
+      class="cw-error"
+      role="alert">部分改动还原失败，解决冲突后将保留 stash。{"\n"}{restoreWarning}</pre>
+  {/if}
   {#if stale}
     <div class="cw-stale" role="status">
       <span>{stale}</span>
@@ -353,7 +357,8 @@
         conflictFiles={files}
         {autostash}
         {initialFile}
-        {stashRestore}
+        {restoreWarning}
+        integrationKind={kind}
         bind:opBusy
         onContinue={doContinue}
         onAbort={doAbort}

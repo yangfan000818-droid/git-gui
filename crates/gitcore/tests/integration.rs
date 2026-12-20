@@ -2622,7 +2622,40 @@ fn setup_conflict_kinds(tag: &str) -> PathBuf {
     a
 }
 
-// 回归:经公开整合入口(merge_branch,内部会跑 auto_resolve_rerere)产生冲突后,
+#[test]
+fn rerere_keeps_short_custom_markers_unmerged() {
+    let dir = init_repo("short-markers");
+    let file = "[id] 中文.txt";
+    write(&dir, ".gitattributes", "*.txt conflict-marker-size=5\n");
+    write(&dir, file, "base");
+    commit_all(&dir, "base");
+    git(&dir, &["checkout", "-qb", "feature"]);
+    write(&dir, file, "incoming");
+    commit_all(&dir, "incoming");
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, file, "local");
+    commit_all(&dir, "local");
+
+    let repo = Repo::open(&dir).unwrap();
+    let result = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(result, UpdateOutcome::Conflicted { .. }),
+        "{result:?}"
+    );
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), [Path::new(file)]);
+    assert!(std::fs::read_to_string(dir.join(file))
+        .unwrap()
+        .starts_with("<<<<< "));
+    repo.resolve_take_side(Path::new(file), Side::Theirs)
+        .unwrap();
+    repo.continue_update(None, false).unwrap();
+    assert_eq!(std::fs::read(dir.join(file)).unwrap(), b"incoming");
+    cleanup(&[&dir]);
+}
+
+// 回归:经公开整合入口 merge_branch 产生冲突后,
 // modify/delete、delete/modify、二进制这些"无 <<<<<<< 标记"的冲突不得被自动吞掉。
 #[test]
 fn auto_resolve_does_not_swallow_non_content_conflicts() {
@@ -2753,6 +2786,14 @@ fn resolve_keep_and_remove_resolve_modify_delete() {
     let conflicted = repo.status().unwrap().conflicted;
     assert!(!conflicted.contains(&PathBuf::from("moddel.txt")));
     assert!(!conflicted.contains(&PathBuf::from("delmod.txt")));
+
+    // 外部已解决后，旧窗口的保留或删除不得暂存新改动、删除新文件。
+    write(&a, "moddel.txt", "new edit");
+    write(&a, "delmod.txt", "new file");
+    assert!(repo.resolve_keep(Path::new("moddel.txt")).is_err());
+    assert!(repo.resolve_remove(Path::new("delmod.txt")).is_err());
+    assert_ne!(git_out(&a, &["show", ":moddel.txt"]), "new edit");
+    assert_eq!(std::fs::read(a.join("delmod.txt")).unwrap(), b"new file");
 
     cleanup(&[&a]);
 }
@@ -2923,15 +2964,39 @@ fn stash_restore_conflict_finish_drops_stash() {
     let cs = repo.conflict_state().unwrap();
     assert_eq!(cs.kind, IntegrationKind::None);
     assert!(!cs.files.is_empty());
+    assert!(cs.autostash.is_some());
+    assert!(cs.restore_warning.is_none());
+    let linked = unique_dir("restore-linked");
+    git(
+        &b,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let other = Repo::open(&linked).unwrap();
+    assert!(other.conflict_state().unwrap().autostash.is_none());
+    other.finish_stash_restore(cs.autostash.clone()).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+    cleanup(&[&linked]);
 
     // 解决(保留本地)→ finish 丢弃 autostash,改动留在工作区。
     repo.resolve_file(Path::new("f.txt"), "1\nLOCAL\n3\n")
         .unwrap();
-    repo.finish_stash_restore(cs.autostash).unwrap();
-    assert!(
-        repo.stashes().unwrap().is_empty(),
-        "finish 后 autostash 应被丢弃"
-    );
+    let reopened = Repo::open(&b).unwrap();
+    assert!(reopened.conflict_state().unwrap().autostash.is_some());
+    // 另一条 stash 把本次记录挤到 stash@{1}，仍应只清理已经贴回的那条。
+    let sha = git_out(&b, &["stash", "create"]);
+    git(&b, &["stash", "store", "-m", "other", &sha]);
+    assert_eq!(repo.stashes().unwrap().len(), 2);
+    reopened.finish_stash_restore(cs.autostash.clone()).unwrap();
+    reopened.finish_stash_restore(cs.autostash).unwrap();
+    assert!(reopened.conflict_state().unwrap().autostash.is_none());
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+    assert_eq!(repo.stashes().unwrap()[0].message, "other");
     assert_eq!(
         std::fs::read_to_string(b.join("f.txt")).unwrap(),
         "1\nLOCAL\n3\n"
@@ -2953,6 +3018,7 @@ fn stash_restore_conflict_abort_keeps_stash() {
         other => panic!("应当 stash 还原冲突,实际 {other:?}"),
     };
 
+    let before_abort = repo.conflict_state().unwrap().autostash;
     repo.abort_stash_restore().unwrap();
     let st = repo.status().unwrap();
     assert!(st.conflicted.is_empty(), "abort 后应无冲突");
@@ -2965,8 +3031,78 @@ fn stash_restore_conflict_abort_keeps_stash() {
         !repo.stashes().unwrap().is_empty(),
         "abort 应保留 stash(原始改动可重试)"
     );
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    write(&b, "f.txt", "new edit\n");
+    assert!(repo.abort_stash_restore().is_err());
+    assert_eq!(std::fs::read(b.join("f.txt")).unwrap(), b"new edit\n");
+    repo.finish_stash_restore(before_abort).unwrap();
+    repo.finish_stash_restore(None).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
 
     cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
+fn failed_branch_integration_restores_dirty_files() {
+    let dir = init_repo("failed-branch");
+    write(&dir, "tracked", "base");
+    commit_all(&dir, "base");
+    write(&dir, "tracked", "local");
+    write(&dir, "untracked", "new");
+    let repo = Repo::open(&dir).unwrap();
+    let opts = UpdateOptions::default();
+    assert!(repo.merge_branch("no-such-branch", &opts).is_err());
+    assert!(repo.rebase_branch("no-such-branch", &opts).is_err());
+    assert_eq!(std::fs::read(dir.join("tracked")).unwrap(), b"local");
+    assert_eq!(std::fs::read(dir.join("untracked")).unwrap(), b"new");
+    assert!(repo.stashes().unwrap().is_empty());
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn stash_restore_untracked_collision_preserves_backup() {
+    for text_conflict in [false, true] {
+        let dir = init_repo("stash-collision");
+        write(&dir, "f.txt", "base\n");
+        commit_all(&dir, "base");
+        git(&dir, &["checkout", "-qb", "feature"]);
+        write(&dir, "f.txt", "target\n");
+        write(&dir, "new.txt", "tracked\n");
+        commit_all(&dir, "target");
+        git(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "new.txt", "untracked\n");
+        if text_conflict {
+            write(&dir, "f.txt", "local\n");
+        }
+        let repo = Repo::open(&dir).unwrap();
+        let result = repo.merge_branch("feature", &UpdateOptions::default());
+        if text_conflict {
+            assert!(matches!(
+                result,
+                Ok(UpdateOutcome::StashRestoreConflict { .. })
+            ));
+            assert_eq!(git_out(&dir, &["show", ":3:f.txt"]), "local");
+            repo.resolve_take_side(Path::new("f.txt"), Side::Theirs)
+                .unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("new.txt"));
+            assert!(repo.stash_pop("stash@{0}").is_err());
+        }
+        let reopened = Repo::open(&dir).unwrap();
+        let state = reopened.conflict_state().unwrap();
+        assert_eq!(state.autostash.is_some(), text_conflict);
+        if text_conflict {
+            assert!(state.restore_warning.unwrap().contains("new.txt"));
+        }
+        reopened
+            .finish_stash_restore(state.autostash.clone())
+            .unwrap();
+        reopened.finish_stash_restore(state.autostash).unwrap();
+        assert!(reopened.conflict_state().unwrap().autostash.is_none());
+        assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"tracked\n");
+        assert_eq!(git_out(&dir, &["show", "stash@{0}^3:new.txt"]), "untracked");
+        cleanup(&[&dir]);
+    }
 }
 
 #[test]
@@ -3806,7 +3942,7 @@ fn cherry_pick_and_revert_empty_resolution_continue_succeeds() {
 }
 
 #[test]
-fn autostash_same_process_unique_labels_find_pop_drop_exact() {
+fn autostash_same_process_unique_labels_keep_unapplied_backups() {
     let (a, remote, b) = setup_conflict("stash-uniq");
     let repo = Repo::open(&b).unwrap();
 
@@ -3822,6 +3958,27 @@ fn autostash_same_process_unique_labels_find_pop_drop_exact() {
         other => panic!("预期 Conflicted + autostash,实际 {other:?}"),
     };
     git(&b, &["merge", "--abort"]);
+
+    // 原生 abort 未贴回的储藏不能被无参数的 continue 误删。
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    repo.finish_stash_restore(None).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+
+    // 相同分支再次合并时工作区干净，旧储藏不能被新整合认领。
+    let clean = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    assert!(matches!(
+        clean,
+        UpdateOutcome::Conflicted {
+            autostash: None,
+            ..
+        }
+    ));
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    assert!(repo.abort_update(Some(s1.clone())).is_err());
+    repo.abort_update(None).unwrap();
+    assert!(!b.join("dirty1.txt").exists());
 
     // 第二次 autostash 冲突(保留 stash2,与 stash1 同进程)
     write(&b, "dirty2.txt", "dirty2\n");
@@ -3840,15 +3997,12 @@ fn autostash_same_process_unique_labels_find_pop_drop_exact() {
     let before = repo.stashes().unwrap();
     assert_eq!(before.len(), 2);
 
-    // 精确丢弃 s1:应保留较新的 s2。
-    repo.finish_stash_restore(Some(s1)).unwrap();
+    // 即使旧请求仍持有 s1 的标签，两个储藏都没有贴回，均需保留。
+    repo.finish_stash_restore(Some(s1.clone())).unwrap();
     let after = repo.stashes().unwrap();
-    assert_eq!(after.len(), 1);
-    assert!(
-        after[0].message.contains(&s2.label),
-        "finish_stash_restore(s1) 应保留 s2,实际 {:?}",
-        after
-    );
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|entry| entry.message.contains(&s1.label)));
+    assert!(after.iter().any(|entry| entry.message.contains(&s2.label)));
     cleanup(&[&a, &remote, &b]);
 }
 

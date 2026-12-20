@@ -766,7 +766,13 @@ pub fn run_continue(args: &PathArg) -> i32 {
     if state.autostash.is_some() {
         return match repo.finish_stash_restore(state.autostash) {
             Ok(()) => {
-                ui::ok("已完成 autostash 还原并清理暂存，改动已保留在工作区");
+                if let Some(warning) = state.restore_warning {
+                    ui::warn(&format!(
+                        "部分改动还原失败，已保留 autostash 备份。\n{warning}"
+                    ));
+                } else {
+                    ui::ok("已完成 autostash 还原并清理暂存，改动已保留在工作区");
+                }
                 EXIT_OK
             }
             Err(e) => {

@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { applyTitleBar } from "$lib/titleBar";
+  import { hasPendingConflict } from "$lib/conflictState";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
@@ -238,11 +239,7 @@
   let showMore = $state(false); // 顶栏「⋯ 更多」下拉(收纳次要操作,给顶栏减负)
   // ── 冲突态(主界面发现与重入):每次 reload 探测主仓库 ──
   let conflictState = $state<ConflictState | null>(null);
-  // 处于冲突/未完成整合态:有进行中整合,或仍有未合并文件(stash 还原冲突)。
-  let inConflict = $derived(
-    !!conflictState &&
-      (conflictState.kind !== "None" || conflictState.files.length > 0),
-  );
+  let inConflict = $derived(conflictState && hasPendingConflict(conflictState));
   // 有冲突的仓库(主仓在前):子仓库的冲突只能从各自 status 发现,
   // 顶层 conflictState 只探测主仓库。
   let conflictedRepos = $derived(repos.filter((r) => r.conflicted.length > 0));
@@ -1742,17 +1739,25 @@
           <span class="cb-text">
             {#if conflictState.kind !== "None"}
               {INTEGRATION_LABEL[conflictState.kind]}进行中
+            {:else if conflictState.autostash}
+              自动储藏还原中
             {:else}
-              还原暂存改动时发生冲突
+              工作区有未合并的文件
             {/if}
-            · {conflictState.files.length} 个冲突文件
+            {#if conflictState.files.length}
+              · {conflictState.files.length} 个冲突文件
+            {/if}
           </span>
           <button
             class="cb-btn cb-resolve"
             onclick={() => openConflictResolution()}
             title="进入冲突解决界面逐个处理"
           >
-            解决冲突
+            {conflictState.files.length
+              ? "解决冲突"
+              : conflictState.kind === "None"
+                ? "完成还原"
+                : "继续整合"}
           </button>
           <button
             class="cb-btn cb-abort"
