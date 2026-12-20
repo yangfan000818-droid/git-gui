@@ -46,31 +46,34 @@
 
   // 把当前分支移回某条 reflog 状态。
   async function restore(e: ReflogEntry) {
+    if (busy) return;
+    const mode = resetMode;
+    const targetPath = path;
     const modes: Record<string, string> = {
       Soft: "改动保留在暂存区",
       Mixed: "改动退回工作区（未暂存，不丢失）",
       Hard: "⚠ 丢弃工作区与暂存区的所有未提交改动（不可恢复）",
     };
-    if (
-      !(await ask(
-        `把当前分支移到 ${e.selector}（${e.sha}）：${modes[resetMode]}。确定?`,
-        { title: "重置到此", kind: "warning" },
-      ))
-    )
-      return;
-    // Hard 二次确认
-    if (
-      resetMode === "Hard" &&
-      !(await ask("硬重置会永久丢弃未提交的改动，不可恢复。确认?", {
-        title: "二次确认:硬重置",
-        kind: "warning",
-      }))
-    )
-      return;
     busy = true;
     error = "";
     try {
-      await invoke("repo_reset", { path, sha: e.full_sha, mode: resetMode });
+      if (
+        !(await ask(
+          `把当前分支移到 ${e.selector}（${e.sha}）：${modes[mode]}。确定?`,
+          { title: "重置到此", kind: "warning" },
+        ))
+      )
+        return;
+      // Hard 二次确认
+      if (
+        mode === "Hard" &&
+        !(await ask("硬重置会永久丢弃未提交的改动，不可恢复。确认?", {
+          title: "二次确认:硬重置",
+          kind: "warning",
+        }))
+      )
+        return;
+      await invoke("repo_reset", { path: targetPath, sha: e.full_sha, mode });
       await load();
       onChanged();
     } catch (e) {
@@ -80,7 +83,7 @@
     }
   }
 
-  // 先收起模式选择,确认后再执行
+  // 先选定条目和模式，再请求确认。
   function prepareRestore(e: ReflogEntry) {
     pendingEntry = e;
     showModePicker = true;

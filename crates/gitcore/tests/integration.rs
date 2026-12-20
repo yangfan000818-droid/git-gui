@@ -1904,6 +1904,98 @@ fn head_branch(dir: &PathBuf) -> String {
 }
 
 #[test]
+fn stale_checkout_targets_cannot_restore_worktree_files() {
+    let dir = init_repo("stale-checkout");
+    write(&dir, "gone", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "gone", "staged");
+    repo.stage_all().unwrap();
+    write(&dir, "gone", "work in progress");
+    assert!(repo.switch_branch("gone").is_err());
+    assert!(repo.switch_branch_autostash("gone").is_err());
+    assert!(repo.checkout_commit("gone").is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("gone")).unwrap(),
+        "work in progress"
+    );
+    assert_eq!(git_out(&dir, &["show", ":gone"]), "staged");
+    assert_eq!(head_branch(&dir), "main");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn create_and_switch_is_atomic_when_blocked() {
+    let dir = init_repo("switch-atomic");
+    let repo = Repo::open(&dir).unwrap();
+    repo.create_and_switch_branch("work", None).unwrap();
+    assert_eq!(head_branch(&dir), "work");
+    write(&dir, "f", "old");
+    commit_all(&dir, "old");
+    git(&dir, &["branch", "start"]);
+    write(&dir, "f", "new");
+    commit_all(&dir, "new");
+    git(&dir, &["tag", "start"]);
+    write(&dir, "f", "dirty");
+    let create = || repo.create_and_switch_branch("topic", Some("refs/heads/start"));
+    assert!(create().is_err());
+    assert_eq!(head_branch(&dir), "work");
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "dirty");
+    assert!(!repo.branches().unwrap().iter().any(|b| b.name == "topic"));
+    write(&dir, "f", "new");
+    create().unwrap();
+    assert_eq!(head_branch(&dir), "topic");
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "old");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn branch_and_tag_lists_preserve_ambiguous_names_and_tracking_counts() {
+    let dir = init_repo("ambiguous-refs");
+    write(&dir, "release", "old");
+    commit_all(&dir, "base");
+    git(&dir, &["tag", "release"]);
+    git(&dir, &["tag", "origin/topic"]);
+    git(&dir, &["branch", "--track", "release", "main"]);
+    write(&dir, "release", "new");
+    commit_all(&dir, "next");
+    git(&dir, &["remote", "add", "origin", "."]);
+    git(&dir, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(&dir, &["branch", "origin/topic"]);
+    let repo = Repo::open(&dir).unwrap();
+    let branches = repo.branches().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .find(|b| b.name == "release")
+            .unwrap()
+            .behind,
+        1
+    );
+    assert!(repo.tags().unwrap().iter().any(|t| t.name == "release"));
+    assert_eq!(repo.remote_branches().unwrap()[0].name, "origin/topic");
+    repo.checkout_remote("origin/topic").unwrap();
+    assert_eq!(head_branch(&dir), "topic");
+    assert_eq!(git_out(&dir, &["log", "-1", "--format=%s"]), "next");
+    repo.delete_tag("release").unwrap();
+    assert!(repo.branches().unwrap().iter().any(|b| b.name == "release"));
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn branch_and_tag_names_are_not_options() {
+    let dir = init_repo("ref-names");
+    write(&dir, "f", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.create_branch("--list", None).is_err());
+    assert!(repo.create_tag("--list", None, None).is_err());
+    assert!(repo.tags().unwrap().is_empty());
+    assert_eq!(repo.branches().unwrap().len(), 1);
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn smart_switch_clean_worktree_switches() {
     let dir = init_repo("sc-clean");
     write(&dir, "a.txt", "base");
@@ -2125,6 +2217,25 @@ fn reset_mixed_keeps_worktree_hard_discards() {
     );
     assert!(!repo.status().unwrap().dirty, "hard 后工作区干净");
 
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn tag_delete_rejects_replaced_annotation_on_same_commit() {
+    let dir = init_repo("tag-replaced");
+    write(&dir, "f", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    repo.create_tag("release", None, Some("old")).unwrap();
+    let old = &repo.tags().unwrap()[0];
+    git(&dir, &["tag", "-f", "-a", "-m", "new", "release"]);
+    assert!(repo.delete_tag_checked(&old.name, &old.oid).is_err());
+    let current = &repo.tags().unwrap()[0];
+    assert_eq!(current.target, old.target);
+    assert_eq!(current.message, "new");
+    repo.delete_tag_checked(&current.name, &current.oid)
+        .unwrap();
+    assert!(repo.tags().unwrap().is_empty());
     cleanup(&[&dir]);
 }
 
@@ -2688,6 +2799,8 @@ fn delete_remote_branch_removes_remote_ref() {
     let remote = bare_remote("delrmt-remote");
     git(&a, &["remote", "add", "origin", remote.to_str().unwrap()]);
     git(&a, &["push", "-q", "origin", "main", "topic"]);
+    git(&a, &["tag", "topic"]);
+    git(&a, &["push", "-q", "origin", "refs/tags/topic"]);
 
     // 删除前:远程应有 topic。
     let before = String::from_utf8(
@@ -2706,6 +2819,10 @@ fn delete_remote_branch_removes_remote_ref() {
         .unwrap()
         .delete_remote_branch("origin", "topic")
         .unwrap();
+    assert!(
+        git_out(&a, &["ls-remote", "--tags", "origin", "refs/tags/topic"])
+            .contains("refs/tags/topic")
+    );
 
     // 删除后:远程应无 topic。
     let after = String::from_utf8(

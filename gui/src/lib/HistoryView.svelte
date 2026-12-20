@@ -262,6 +262,7 @@
   // 子模块变更 → 该 old..new 区间的子仓提交(父仓 commit 展开子模块,对标 WebStorm)
   let submoduleRanges = $state<Record<string, LogEntry[]>>({});
   let detailLoading = $state(false);
+  let detailRequest = 0;
   let detailError = $state("");
   let copied = $state(false);
   let authorFilter = $state("");
@@ -398,6 +399,19 @@
         rootWarnings = [];
         hasMore = res.commits.length >= maxCount;
       }
+      // 重新筛选后只保留仍在当前列表中的提交，多仓可能共享同一个 SHA。
+      if (selectedCommit) {
+        const rows = hasSub ? (graphMode ? mergedGraph : mergedRows) : commits;
+        const visible = rows.some(
+          (row) =>
+            row.entry.full_sha === selectedCommit?.full_sha &&
+            ("repo_path" in row ? row.repo_path : path) === selectedRepoPath,
+        );
+        if (!visible) {
+          selectedCommit = null;
+          detailLoading = false;
+        }
+      }
     } catch (e) {
       if (version === loadVersion) error = String(e);
     } finally {
@@ -521,14 +535,18 @@
 
   // repoPath:该提交所属仓库的绝对路径(合并视图下可能是子仓);单仓视图传主仓 path。
   async function selectCommit(entry: LogEntry, repoPath: string) {
+    if (operationInProgress) return;
+    const request = ++detailRequest;
     if (roots.length) onSelectRoot(repoPath);
     selectedCommit = entry;
     selectedRepoPath = repoPath;
     const stillSelected = () =>
+      request === detailRequest &&
       selectedRepoPath === repoPath &&
       selectedCommit?.full_sha === entry.full_sha;
     detailLoading = true;
     detailError = "";
+    operationError = "";
     commitMsg = "";
     commitDiffs = [];
     submoduleRanges = {};
@@ -549,7 +567,7 @@
       if (!stillSelected()) return;
       commitMsg = msg;
       commitDiffs = diffs;
-      void loadSubmoduleRanges(repoPath, entry.full_sha, diffs);
+      void loadSubmoduleRanges(repoPath, diffs, stillSelected);
     } catch (e) {
       if (stillSelected()) detailError = String(e);
     } finally {
@@ -558,11 +576,10 @@
   }
 
   // 对该提交里的每个子模块指针变化,取其 old..new 区间的子仓提交(失败则只显示指针)。
-  // 传入 sha 守卫:慢请求返回时若已切到别的提交,丢弃结果避免写入过期区间。
   async function loadSubmoduleRanges(
     repoPath: string,
-    sha: string,
     diffs: FileDiff[],
+    stillSelected: () => boolean,
   ) {
     for (const f of diffs) {
       if (!isSubmoduleChange(f)) continue;
@@ -575,13 +592,11 @@
           oldSha: old,
           newSha,
         });
-        if (selectedRepoPath !== repoPath || selectedCommit?.full_sha !== sha)
-          return; // 已切换,丢弃
+        if (!stillSelected()) return; // 已切换,丢弃
         submoduleRanges = { ...submoduleRanges, [f.path]: commits };
       } catch {
         // 子仓未拉取该区间或为回退:存空数组,表示"已尝试但无结果"(区别于尚在加载)
-        if (selectedRepoPath !== repoPath || selectedCommit?.full_sha !== sha)
-          return;
+        if (!stillSelected()) return;
         submoduleRanges = { ...submoduleRanges, [f.path]: [] };
       }
     }
@@ -635,16 +650,16 @@
     if (!selectedCommit || operationInProgress) return;
     const targetPath = selectedRepoPath;
     const sha = selectedCommit.full_sha;
-    if (
-      !(await ask(
-        `检出 ${selectedCommit.sha} 将进入 detached HEAD（游离头指针，不在任何分支上）。确定?`,
-        { title: "检出提交", kind: "warning" },
-      ))
-    )
-      return;
     operationInProgress = true;
     operationError = "";
     try {
+      if (
+        !(await ask(
+          `检出 ${selectedCommit.sha} 将进入 detached HEAD（游离头指针，不在任何分支上）。确定?`,
+          { title: "检出提交", kind: "warning" },
+        ))
+      )
+        return;
       await invoke("repo_checkout_commit", {
         path: targetPath,
         sha,
@@ -699,18 +714,18 @@
     const target = selectedCommit;
     const mode = resetMode;
     // 硬重置会丢弃工作区改动,额外二次确认。
-    if (
-      mode === "Hard" &&
-      !(await ask(
-        `硬重置到 ${selectedCommit.sha}：将丢弃工作区与暂存区的所有未提交改动(不可恢复);分支位置可在完成后短暂撤销或经 reflog 找回。确定?`,
-        { title: "硬重置", kind: "warning" },
-      ))
-    ) {
-      return;
-    }
     operationInProgress = true;
     operationError = "";
     try {
+      if (
+        mode === "Hard" &&
+        !(await ask(
+          `硬重置到 ${selectedCommit.sha}：将丢弃工作区与暂存区的所有未提交改动(不可恢复);分支位置可在完成后短暂撤销或经 reflog 找回。确定?`,
+          { title: "硬重置", kind: "warning" },
+        ))
+      ) {
+        return;
+      }
       const undo = await invoke("repo_reset", {
         path: targetPath,
         sha: target.full_sha,
@@ -1047,9 +1062,10 @@
             if (!selectedCommit) selectedRepoPath = activePath;
             showReflog = true;
           }}
-          disabled={!selectedCommit &&
-            !!roots.length &&
-            !roots.some((root) => root.path === activePath)}
+          disabled={operationInProgress ||
+            (!selectedCommit &&
+              !!roots.length &&
+              !roots.some((root) => root.path === activePath))}
           title="查看 HEAD 走过的历史(reflog),可从中恢复被变基/重置丢掉的状态"
           >Reflog</button
         >
@@ -1329,6 +1345,7 @@
               <input
                 type="radio"
                 name="resetmode"
+                disabled={operationInProgress}
                 value="Mixed"
                 bind:group={resetMode}
               />
@@ -1341,6 +1358,7 @@
               <input
                 type="radio"
                 name="resetmode"
+                disabled={operationInProgress}
                 value="Soft"
                 bind:group={resetMode}
               />
@@ -1353,6 +1371,7 @@
               <input
                 type="radio"
                 name="resetmode"
+                disabled={operationInProgress}
                 value="Hard"
                 bind:group={resetMode}
               />

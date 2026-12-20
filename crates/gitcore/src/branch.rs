@@ -22,11 +22,11 @@ pub struct BranchInfo {
 
 /// 列出所有本地分支。
 pub(crate) fn list_branches(repo: &Repo) -> Result<Vec<BranchInfo>, Error> {
-    let output = repo.git(&[
+    let output = repo.git_env(&[
         "for-each-ref",
-        "--format=%(refname:strip=2)%00%(upstream:short)%00%(upstream:track)%00%(HEAD)",
+        "--format=%(refname:strip=2)%00%(upstream:strip=2)%00%(upstream:track,nobracket)%00%(HEAD)",
         "refs/heads/",
-    ])?;
+    ], C_LOCALE)?;
 
     let mut branches = Vec::new();
     for line in output.lines() {
@@ -61,13 +61,18 @@ pub(crate) fn list_branches(repo: &Repo) -> Result<Vec<BranchInfo>, Error> {
 
 /// 列出所有远程跟踪分支(refs/remotes/),过滤掉 origin/HEAD 这类符号引用。
 pub(crate) fn list_remote_branches(repo: &Repo) -> Result<Vec<BranchInfo>, Error> {
-    let output = repo.git(&["for-each-ref", "--format=%(refname:short)", "refs/remotes/"])?;
+    let output = repo.git(&[
+        "for-each-ref",
+        "--format=%(refname:strip=2)%00%(symref)",
+        "refs/remotes/",
+    ])?;
 
     let mut branches = Vec::new();
     for line in output.lines() {
-        let name = line.trim();
-        // origin/HEAD 是符号引用(指向默认分支),不是真分支
-        if name.is_empty() || name.ends_with("/HEAD") {
+        let Some((name, symref)) = line.split_once('\0') else {
+            continue;
+        };
+        if name.is_empty() || !symref.is_empty() {
             continue;
         }
         branches.push(BranchInfo {
@@ -91,8 +96,7 @@ fn local_name_from_remote(remote_branch: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// 需按 stderr 文案判断结果的 checkout 固定 C locale:本地化的 git(如 Git for Windows
-/// 跟随系统语言)会输出译文,逐个语言补匹配串补不全。
+/// 固定跟踪计数与切换错误的语言，避免本地化的 Git 输出导致解析失败。
 const C_LOCALE: &[(&str, &str)] = &[("LC_ALL", "C")];
 
 /// 判断 git checkout 失败是否因为"本地改动会被覆盖"(stderr 须来自 [`C_LOCALE`] 下的调用)。
@@ -146,13 +150,20 @@ fn resolve_remote_checkout_target<'a>(
     Ok(local)
 }
 
-/// 检出远程分支为本地跟踪分支(git checkout -b <local> --track <remote>)。
+/// 检出远程分支为本地跟踪分支。
 pub(crate) fn checkout_remote(repo: &Repo, remote_branch: &str) -> Result<(), Error> {
     let local = resolve_remote_checkout_target(repo, remote_branch)?;
-    // 不预检脏区:让 git checkout 自己判。改动不冲突则成功(静默带到新分支),
+    // 不预检脏区:让 Git 自己判。改动不冲突则成功(静默带到新分支),
     // 冲突则返回可识别错误给前端做 Smart Checkout。
     finish_checkout(repo.git_env(
-        &["checkout", "-b", local, "--track", remote_branch],
+        &[
+            "switch",
+            "-c",
+            local,
+            "--track",
+            "--",
+            &format!("refs/remotes/{remote_branch}"),
+        ],
         C_LOCALE,
     ))
 }
@@ -173,7 +184,7 @@ fn parse_track(track: &str) -> (u32, u32) {
 
 /// 创建新分支（不切换）。`start` 为 None 时从当前 HEAD 创建,Some 时从指定起点(分支/提交)创建。
 pub(crate) fn create_branch(repo: &Repo, name: &str, start: Option<&str>) -> Result<(), Error> {
-    let mut args = vec!["branch", name];
+    let mut args = vec!["branch", "--", name];
     if let Some(s) = start {
         args.push(s);
     }
@@ -181,16 +192,29 @@ pub(crate) fn create_branch(repo: &Repo, name: &str, start: Option<&str>) -> Res
     Ok(())
 }
 
-/// 切换到指定分支。不预检脏区:让 git checkout 自己判——改动与目标分支无冲突则成功,
-/// 冲突则返回可识别错误给前端做 Smart Checkout(对标 WebStorm)。
+/// 只切换已有本地分支。列表过期时 checkout 可能把同名文件从索引覆盖回工作区。
 pub(crate) fn switch_branch(repo: &Repo, name: &str) -> Result<(), Error> {
-    finish_checkout(repo.git_env(&["checkout", name], C_LOCALE))
+    finish_checkout(repo.git_env(&["switch", "--no-guess", "--", name], C_LOCALE))
+}
+
+/// 用同一次 switch 创建并切换，工作区阻止切换时不会残留新分支。
+pub(crate) fn create_and_switch_branch(
+    repo: &Repo,
+    name: &str,
+    start: Option<&str>,
+) -> Result<(), Error> {
+    // 首次提交前 HEAD 还没有指向提交，此时省略起点也能切换。
+    let mut args = vec!["switch", "-c", name];
+    if let Some(start) = start {
+        args.extend(["--", start]);
+    }
+    finish_checkout(repo.git_env(&args, C_LOCALE))
 }
 
 /// 检出某个提交,进入 detached HEAD(对标 WebStorm Checkout Revision)。
-/// 不预检脏区:让 git checkout 自己判,冲突才拒(与 [`switch_branch`] 一致)。
+/// 不预检脏区:让 Git 自己判，冲突时拒绝切换。
 pub(crate) fn checkout_commit(repo: &Repo, sha: &str) -> Result<(), Error> {
-    finish_checkout(repo.git_env(&["checkout", sha], C_LOCALE))
+    finish_checkout(repo.git_env(&["switch", "--detach", "--", sha], C_LOCALE))
 }
 
 /// 脏工作区切换(smart checkout)的结果。
@@ -239,7 +263,18 @@ fn checkout_autostash(repo: &Repo, args: &[&str]) -> Result<SwitchOutcome, Error
 
 /// 脏工作区智能切换本地分支(smart checkout)。
 pub(crate) fn switch_branch_autostash(repo: &Repo, name: &str) -> Result<SwitchOutcome, Error> {
-    checkout_autostash(repo, &["checkout", name])
+    if !repo
+        .git_checked(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ])?
+        .success
+    {
+        return Err(Error::Precondition(format!("本地分支 {name} 已不存在")));
+    }
+    checkout_autostash(repo, &["switch", "--no-guess", "--", name])
 }
 
 /// 脏工作区智能检出远程分支为本地跟踪分支(smart checkout)。
@@ -248,12 +283,22 @@ pub(crate) fn checkout_remote_autostash(
     remote_branch: &str,
 ) -> Result<SwitchOutcome, Error> {
     let local = resolve_remote_checkout_target(repo, remote_branch)?;
-    checkout_autostash(repo, &["checkout", "-b", local, "--track", remote_branch])
+    checkout_autostash(
+        repo,
+        &[
+            "switch",
+            "-c",
+            local,
+            "--track",
+            "--",
+            &format!("refs/remotes/{remote_branch}"),
+        ],
+    )
 }
 
 /// 脏工作区智能检出提交,进入 detached HEAD(smart checkout)。
 pub(crate) fn checkout_commit_autostash(repo: &Repo, sha: &str) -> Result<SwitchOutcome, Error> {
-    checkout_autostash(repo, &["checkout", sha])
+    checkout_autostash(repo, &["switch", "--detach", "--", sha])
 }
 
 /// 删除分支（安全模式：不删除未合并的分支）。返回撤销凭据(原 tip,供重建)。
@@ -267,7 +312,7 @@ pub(crate) fn delete_branch(repo: &Repo, name: &str) -> Result<crate::undo::Undo
         .git(&["rev-parse", "--verify", &format!("refs/heads/{name}")])?
         .trim()
         .to_string();
-    repo.git(&["branch", "-d", name])?;
+    repo.git(&["branch", "-d", "--", name])?;
     Ok(crate::undo::UndoAction::RestoreBranch {
         name: name.to_string(),
         sha: tip,
@@ -278,13 +323,19 @@ pub(crate) fn delete_branch(repo: &Repo, name: &str) -> Result<crate::undo::Undo
 /// 远程拒绝 / 无权限 / 无网络时 git 非零退出 → `Error::Git`(交前端提示)。
 /// `remote` / `branch` 由调用方从远程分支名(如 `origin/feature/x`)按第一个 `/` 拆出。
 pub(crate) fn delete_remote_branch(repo: &Repo, remote: &str, branch: &str) -> Result<(), Error> {
-    repo.git(&["push", remote, "--delete", branch])?;
+    repo.git(&[
+        "push",
+        "--delete",
+        "--",
+        remote,
+        &format!("refs/heads/{branch}"),
+    ])?;
     Ok(())
 }
 
 /// 重命名分支(git branch -m;目标名已存在时 git 报错)。
 pub(crate) fn rename_branch(repo: &Repo, old: &str, new: &str) -> Result<(), Error> {
-    repo.git(&["branch", "-m", old, new])?;
+    repo.git(&["branch", "-m", "--", old, new])?;
     Ok(())
 }
 

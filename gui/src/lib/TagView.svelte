@@ -4,6 +4,7 @@
 
   interface TagInfo {
     name: string;
+    oid: string;
     target: string;
     message: string;
   }
@@ -24,7 +25,7 @@
   let error = $state("");
   let newName = $state("");
   let newMessage = $state("");
-  let pushedNames = $state<string[]>([]); // 本次会话已推送的 tag(显示 ✓)
+  let pushed = $state(new Map<string, string>()); // 本次会话已推送的 tag(显示 ✓)
 
   async function load() {
     loading = true;
@@ -41,7 +42,7 @@
   // 在 HEAD 创建 tag(message 非空 → 注释标签)。
   async function create() {
     const name = newName.trim();
-    if (!name) return;
+    if (loading || busy || !name) return;
     busy = true;
     error = "";
     try {
@@ -62,21 +63,26 @@
     }
   }
 
-  async function remove(name: string) {
-    if (
-      !(await ask(`确定删除 tag「${name}」?`, {
-        title: "删除 Tag",
-        kind: "warning",
-      }))
-    )
-      return;
+  async function remove({ name, oid }: TagInfo) {
+    if (busy) return;
+    const target = path;
     busy = true;
     error = "";
     try {
-      await invoke("repo_delete_tag", { path, name });
+      if (
+        !(await ask(`确定删除 tag「${name}」?`, {
+          title: "删除 Tag",
+          kind: "warning",
+        }))
+      )
+        return;
+      await invoke("repo_delete_tag", { path: target, name, oid });
+      pushed = new Map(pushed);
+      pushed.delete(name);
       await load();
       onChanged();
     } catch (e) {
+      await load();
       error = String(e);
     } finally {
       busy = false;
@@ -84,12 +90,13 @@
   }
 
   // 推送该 tag 到默认远程。
-  async function push(name: string) {
+  async function push({ name, oid }: TagInfo) {
+    if (busy) return;
     busy = true;
     error = "";
     try {
       await invoke("repo_push_tag", { path, name });
-      if (!pushedNames.includes(name)) pushedNames = [...pushedNames, name];
+      pushed = new Map(pushed).set(name, oid);
     } catch (e) {
       error = String(e);
     } finally {
@@ -99,11 +106,12 @@
 
   // 一键全推所有 tag。
   async function pushAll() {
+    if (busy) return;
     busy = true;
     error = "";
     try {
       await invoke("repo_push_all_tags", { path });
-      pushedNames = tags.map((t) => t.name);
+      pushed = new Map(tags.map((t) => [t.name, t.oid]));
     } catch (e) {
       error = String(e);
     } finally {
@@ -112,7 +120,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape" && !busy) onClose();
   }
 
   $effect(() => {
@@ -126,7 +134,7 @@
   role="dialog"
   aria-modal="true"
   tabindex="-1"
-  onclick={onClose}
+  onclick={() => !busy && onClose()}
   onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -134,7 +142,12 @@
   <div class="tv-panel" onclick={(e) => e.stopPropagation()}>
     <div class="tv-header">
       <h3>Tag 标签</h3>
-      <button class="tv-close" onclick={onClose} aria-label="关闭">×</button>
+      <button
+        class="tv-close"
+        disabled={busy}
+        onclick={onClose}
+        aria-label="关闭">×</button
+      >
     </div>
 
     {#if error}
@@ -160,7 +173,7 @@
       />
       <button
         class="tv-create-btn"
-        disabled={busy || !newName.trim()}
+        disabled={loading || busy || !newName.trim()}
         onclick={create}
         title="在当前 HEAD 创建 tag(填注释则为注释标签)">创建</button
       >
@@ -193,15 +206,15 @@
             </div>
             <button
               class="tv-push"
-              disabled={busy || pushedNames.includes(t.name)}
-              onclick={() => push(t.name)}
+              disabled={busy || pushed.get(t.name) === t.oid}
+              onclick={() => push(t)}
               title="把该 tag 推送到远程(git push <remote> <tag>)"
-              >{pushedNames.includes(t.name) ? "已推送 ✓" : "推送"}</button
+              >{pushed.get(t.name) === t.oid ? "已推送 ✓" : "推送"}</button
             >
             <button
               class="tv-del"
               disabled={busy}
-              onclick={() => remove(t.name)}
+              onclick={() => remove(t)}
               title="删除此 tag(git tag -d)">删除</button
             >
           </li>

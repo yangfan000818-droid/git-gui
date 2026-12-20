@@ -304,6 +304,11 @@ impl Repo {
         tags::delete_tag(self, name)
     }
 
+    /// 仅删除仍指向指定对象的标签。
+    pub fn delete_tag_checked(&self, name: &str, oid: &str) -> Result<(), Error> {
+        tags::delete_tag_checked(self, name, oid)
+    }
+
     /// 把一个 tag 推送到默认远程。
     pub fn push_tag(&self, name: &str) -> Result<(), Error> {
         tags::push_tag(self, name)
@@ -785,6 +790,11 @@ impl Repo {
     /// 创建新分支。`start` 为 None 时从当前 HEAD,Some 时从指定起点(分支/提交)。
     pub fn create_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
         branch::create_branch(self, name, start)
+    }
+
+    /// 从指定起点新建并切换分支，切换失败时保留原状态。
+    pub fn create_and_switch_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
+        branch::create_and_switch_branch(self, name, start)
     }
 
     /// 切换到指定分支。
