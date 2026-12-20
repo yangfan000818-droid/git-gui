@@ -469,6 +469,32 @@ fn workspace_update_resumes_existing_conflict_on_the_same_root() {
 }
 
 #[test]
+fn cancellable_workspace_and_submodule_updates_abort_when_cancelled() {
+    let dir = init_repo("cancellable-update");
+    let repo = Repo::open(&dir).unwrap();
+    let cancel = CancelToken::default();
+    cancel.cancel();
+
+    let err = repo
+        .update_workspace_root_cancellable(&UpdateOptions::default(), &cancel)
+        .unwrap_err();
+    assert!(matches!(err, gitcore::Error::Cancelled));
+    assert_eq!(err.to_string(), "操作已取消");
+
+    let err = repo
+        .update_submodule_on_branch_cancellable(
+            Path::new("sub"),
+            &UpdateOptions::default(),
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, gitcore::Error::Cancelled));
+    assert_eq!(err.to_string(), "操作已取消");
+
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn clean_repo_reports_branch_and_not_dirty() {
     let dir = init_repo("clean");
     write(&dir, "a.txt", "hello");

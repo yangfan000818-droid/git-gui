@@ -594,14 +594,27 @@ pub(crate) fn update_submodule_on_branch(
     sub_path: &std::path::Path,
     opts: &UpdateOptions,
 ) -> Result<SubmoduleUpdate, Error> {
+    update_submodule_on_branch_cancellable(main_repo, sub_path, opts, &CancelToken::default())
+}
+
+/// 同 [`update_submodule_on_branch`],但支持经 `cancel` 中止进行中的更新。
+pub(crate) fn update_submodule_on_branch_cancellable(
+    main_repo: &Repo,
+    sub_path: &std::path::Path,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let abs = main_repo.workdir().join(sub_path);
     if !abs.join(".git").try_exists()? {
         return Err(Error::Precondition("子模块尚未初始化，请刷新仓库".into()));
     }
     let sub = Repo::open(&abs)?;
-    match update_workspace_root(&sub, opts)? {
+    match update_workspace_root_cancellable(&sub, opts, cancel)? {
         SubmoduleUpdate::SkippedDetached => {
-            crate::submodule::update_submodule(main_repo, sub_path)?;
+            crate::submodule::update_submodule_cancellable(main_repo, sub_path, cancel)?;
             Ok(SubmoduleUpdate::SyncedToRecorded)
         }
         outcome => Ok(outcome),
@@ -613,6 +626,18 @@ pub(crate) fn update_workspace_root(
     repo: &Repo,
     opts: &UpdateOptions,
 ) -> Result<SubmoduleUpdate, Error> {
+    update_workspace_root_cancellable(repo, opts, &CancelToken::default())
+}
+
+/// 同 [`update_workspace_root`],但支持经 `cancel` 中止进行中的更新。
+pub(crate) fn update_workspace_root_cancellable(
+    repo: &Repo,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let files = crate::conflict::conflicted_files(repo)?;
     if in_progress(repo)?.is_some() {
         return Ok(SubmoduleUpdate::Conflicted {
@@ -630,10 +655,17 @@ pub(crate) fn update_workspace_root(
     if !repo.git_checked(&["symbolic-ref", "-q", "HEAD"])?.success {
         return Ok(SubmoduleUpdate::SkippedDetached);
     }
-    update_on_branch(repo, opts)
+    update_on_branch(repo, opts, cancel)
 }
 
-fn update_on_branch(sub: &Repo, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
+fn update_on_branch(
+    sub: &Repo,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     // 当前分支无 upstream → 无拉取目标,跳过。
     let has_upstream = sub
         .git_checked(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?
@@ -647,8 +679,7 @@ fn update_on_branch(sub: &Repo, opts: &UpdateOptions) -> Result<SubmoduleUpdate,
         recurse_submodules: false,
         ..opts.clone()
     };
-    let cancel = CancelToken::default();
-    match execute_update(sub, &sub_opts, &cancel)? {
+    match execute_update(sub, &sub_opts, cancel)? {
         UpdateOutcome::AlreadyUpToDate => Ok(SubmoduleUpdate::UpToDate),
         UpdateOutcome::FastForwarded { commits } => Ok(SubmoduleUpdate::Updated { commits }),
         UpdateOutcome::Integrated { commits, .. } => Ok(SubmoduleUpdate::Updated { commits }),

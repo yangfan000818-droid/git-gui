@@ -3,7 +3,9 @@
   // emit conflict-done 通知主窗刷新并自关。可自由调整大小 / 全屏。
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { applyTitleBar } from "$lib/titleBar";
+  import { applyAppearance } from "$lib/appearance";
+  import { watchGlassRegions } from "$lib/glass";
+  import { installCyberEffects } from "$lib/cyberEffects";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { ask } from "@tauri-apps/plugin-dialog";
   import { onMount, onDestroy, untrack } from "svelte";
@@ -13,6 +15,7 @@
     detectStaleReason,
   } from "$lib/conflictState";
   import type {
+    AppearanceSettings,
     ConflictFile,
     ConflictState,
     IntegrationKind,
@@ -49,26 +52,12 @@
   let reloadKey = $state(0); // 上下文变化 / 多提交再冲突时强制 ConflictView 重挂
   let contextSeq = 0; // 请求序号:防止连发 conflict-context-changed 乱序响应覆盖新上下文
 
-  async function applyAppearance() {
+  async function loadAppearance() {
     try {
-      const s = await invoke<{
-        theme: string;
-        density: string;
-        font_size: string;
-        background_transparency: number;
-      }>("get_settings");
-      const b = document.body;
-      b.setAttribute("data-theme", s.theme || "neon-dark");
-      b.setAttribute("data-density", s.density || "comfortable");
-      b.setAttribute("data-font-size", s.font_size || "medium");
-      const transparency = Math.min(
-        100,
-        Math.max(0, s.background_transparency ?? 30),
-      );
-      b.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-      applyTitleBar(s.theme);
+      const s = await invoke<AppearanceSettings>("get_settings");
+      applyAppearance(s);
     } catch {
-      document.body.setAttribute("data-theme", "neon-dark");
+      applyAppearance({ theme: "neon-dark" });
     }
   }
 
@@ -193,8 +182,19 @@
   let unlisten: UnlistenFn | null = null;
   let unlistenClose: UnlistenFn | null = null;
   let unlistenFocus: UnlistenFn | null = null;
+  let unlistenAppearance: UnlistenFn | null = null;
+  let cleanupGlass: (() => void) | undefined;
+  let cleanupCyberEffects: (() => void) | undefined;
   onMount(async () => {
-    await applyAppearance();
+    cleanupGlass = watchGlassRegions();
+    cleanupCyberEffects = installCyberEffects();
+    await loadAppearance();
+    unlistenAppearance = await listen<AppearanceSettings>(
+      "appearance-changed",
+      (e) => {
+        if (e.payload) applyAppearance(e.payload);
+      },
+    );
     unlisten = await listen<ConflictContext | null>(
       "conflict-context-changed",
       (e) => {
@@ -232,6 +232,9 @@
     unlisten?.();
     unlistenClose?.();
     unlistenFocus?.();
+    unlistenAppearance?.();
+    cleanupGlass?.();
+    cleanupCyberEffects?.();
   });
 
   // Git 命令已成功。通知或关窗失败时,重试只补上尚未执行成功的步骤。
@@ -384,9 +387,13 @@
   :global(body) {
     height: 100%;
     margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
   }
   .conflict-window {
-    height: 100vh;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -407,11 +414,11 @@
     z-index: 100000;
   }
   .cw-error {
-    background: #3a1d1d;
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     padding: 8px 12px;
-    color: var(--color-error, #f7788b);
+    color: var(--color-error);
     white-space: pre-wrap;
     font-size: 12px;
     margin: 12px;
@@ -421,8 +428,8 @@
     padding: 16px;
   }
   .cw-notice {
-    background: rgba(88, 166, 255, 0.12);
-    border: 1px solid rgba(88, 166, 255, 0.3);
+    background: rgba(var(--cyan-rgb), 0.12);
+    border: 1px solid rgba(var(--cyan-rgb), 0.3);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--text-primary, #e6edf3);
@@ -433,8 +440,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    background: rgba(210, 153, 34, 0.12);
-    border: 1px solid rgba(210, 153, 34, 0.35);
+    background: rgba(var(--warn-rgb), 0.12);
+    border: 1px solid rgba(var(--warn-rgb), 0.35);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--text-primary, #e6edf3);
@@ -455,6 +462,6 @@
     cursor: pointer;
   }
   .cw-stale-btn:hover {
-    border-color: var(--accent-cyan, #58a6ff);
+    border-color: var(--accent-cyan);
   }
 </style>

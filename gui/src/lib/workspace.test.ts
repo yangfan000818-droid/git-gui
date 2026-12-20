@@ -60,4 +60,28 @@ it("同名子模块使用各自父仓,未初始化的模块只提供初始化入
     path: "/work/customer",
     subPath,
   });
+
+  rpc.mockResolvedValueOnce("UpToDate");
+  await updateTarget(repos[0], options, "op-root");
+  expect(rpc).toHaveBeenLastCalledWith("update_workspace_root", {
+    path: "/work/admin",
+    options,
+    opId: "op-root",
+  });
+
+  rpc.mockResolvedValueOnce("UpToDate");
+  await updateTarget(repos[1], options, "op-sub");
+  expect(rpc).toHaveBeenLastCalledWith("repo_update_submodule_on_branch", {
+    path: "/work/admin",
+    subPath,
+    options,
+    opId: "op-sub",
+  });
+
+  await updateTarget(repos[3], options, "op-init");
+  expect(rpc).toHaveBeenLastCalledWith("repo_submodule_update", {
+    path: "/work/customer",
+    subPath,
+    opId: "op-init",
+  });
 });

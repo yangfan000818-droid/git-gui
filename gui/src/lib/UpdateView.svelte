@@ -310,10 +310,14 @@
   async function processSubmodulesFrom(start: number) {
     phase = "submodules_updating";
     for (let i = start; i < submodules.length; i++) {
+      if (destroyed || cancelled) break;
       const sub = submodules[i];
       subCurrent = sub.label;
+      opId = crypto.randomUUID();
       try {
-        const r = await updateTarget(sub, buildOptions());
+        const r = await updateTarget(sub, buildOptions(), opId);
+        if (destroyed) return;
+        if (cancelled) break;
         if (typeof r === "object" && !("Updated" in r)) {
           subCurrent = "";
           resolvingSubIndex = i;
@@ -327,13 +331,22 @@
         const { status, detail } = describeSub(r);
         subResults = [...subResults, { label: sub.label, status, detail }];
       } catch (e) {
+        if (cancelled && String(e) === "操作已取消") break;
         subResults = [
           ...subResults,
           { label: sub.label, status: "fail", detail: String(e) },
         ];
+      } finally {
+        opId = "";
       }
     }
+    if (destroyed) return;
     subCurrent = "";
+    if (cancelled) {
+      if (subResults.length > 0 || outcome !== null) await onRefresh();
+      onClose();
+      return;
+    }
     phase = "outcome";
     if (canAutoClose()) scheduleAutoClose();
   }
@@ -517,10 +530,13 @@
   });
 
   function cancelOp() {
-    // executing 阶段:设标志让 doExecute catch 静默处理
-    if (phase === "executing" && !cancelled) {
+    // executing / submodules_updating 阶段:设标志并通知后端中止当前 git 子进程
+    if (
+      (phase === "executing" || phase === "submodules_updating") &&
+      !cancelled
+    ) {
       cancelled = true;
-      if (opId) invoke("cancel_op", { opId });
+      if (opId) void invoke("cancel_op", { opId });
       else onClose();
       return;
     }
@@ -652,7 +668,7 @@
         disabled={cancelled}
         title="整合前可取消更新，整合开始后将停止后续操作"
       >
-        取消
+        {cancelled ? "正在取消…" : "取消"}
       </button>
     </div>
   {/if}
@@ -680,6 +696,14 @@
           </li>
         {/if}
       </ul>
+      <button
+        class="btn-danger"
+        onclick={cancelOp}
+        disabled={cancelled}
+        title="整合前可取消当前仓库更新，并停止后续仓库"
+      >
+        {cancelled ? "正在取消…" : "取消"}
+      </button>
     </div>
   {/if}
 
@@ -911,8 +935,8 @@
     min-width: 0;
   }
   .update-error {
-    background: #3a1d1d;
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--color-error);
@@ -936,14 +960,14 @@
     cursor: pointer;
   }
   .btn-primary:hover {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
   .btn-primary:disabled {
     opacity: 0.5;
     cursor: default;
   }
   .btn-danger {
-    background: rgba(247, 120, 139, 0.2);
+    background: rgba(var(--error-rgb), 0.2);
     border: none;
     border-radius: 6px;
     color: #fff;
@@ -952,7 +976,7 @@
     cursor: pointer;
   }
   .btn-danger:hover {
-    background: rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.25);
   }
   /* ── 进度条(executing) ── */
   .executing {
@@ -1024,7 +1048,7 @@
     max-width: 480px;
   }
   .outcome-success {
-    border-color: rgba(86, 211, 100, 0.2);
+    border-color: rgba(var(--neon-rgb), 0.2);
   }
   .outcome-warn {
     border-color: #5a4a2d;

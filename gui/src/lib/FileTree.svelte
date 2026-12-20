@@ -319,7 +319,7 @@
     background: var(--bg-hover, rgba(255, 255, 255, 0.05));
   }
   .file-row.selected {
-    background: var(--bg-elevated, rgba(88, 166, 255, 0.15));
+    background: var(--bg-elevated, rgba(var(--cyan-rgb), 0.15));
   }
   .file-row.selected::before {
     content: "";
@@ -328,7 +328,7 @@
     top: 4px;
     bottom: 4px;
     width: 3px;
-    background: var(--accent-cyan, #58a6ff);
+    background: var(--accent-cyan);
     border-radius: 0 2px 2px 0;
   }
 
@@ -438,23 +438,23 @@
   }
   .stage {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
   .stage:hover {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
   }
   .unstage {
     color: var(--accent-gold);
-    border-color: rgba(227, 179, 65, 0.25);
+    border-color: rgba(var(--gold-rgb), 0.25);
   }
   .unstage:hover {
-    background: rgba(227, 179, 65, 0.1);
+    background: rgba(var(--gold-rgb), 0.1);
   }
   .discard {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
   .discard:hover {
-    background: rgba(247, 120, 139, 0.1);
+    background: rgba(var(--error-rgb), 0.1);
   }
 </style>

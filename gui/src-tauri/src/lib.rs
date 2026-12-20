@@ -903,28 +903,49 @@ async fn repo_stash_drop(
 
 /// 初始化/更新子仓库到父仓库记录的提交。可能较慢(需 clone/fetch),故 spawn_blocking。
 #[tauri::command]
-async fn repo_submodule_update(path: String, sub_path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn repo_submodule_update(
+    path: String,
+    sub_path: String,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
+) -> Result<(), String> {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.submodule_update(Path::new(&sub_path))
+        repo.submodule_update_cancellable(Path::new(&sub_path), &cancel)
             .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn update_workspace_root(
     path: String,
     options: UpdateOptions,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
 ) -> Result<SubmoduleUpdate, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.update_workspace_root(&options)
+        repo.update_workspace_root_cancellable(&options, &cancel)
             .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
 }
 
 /// 把子仓更新到它当前分支的 upstream 并留在该分支(对标 WebStorm,不 detach)。
@@ -934,14 +955,23 @@ async fn repo_update_submodule_on_branch(
     path: String,
     sub_path: String,
     options: UpdateOptions,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
 ) -> Result<SubmoduleUpdate, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.update_submodule_on_branch(Path::new(&sub_path), &options)
+        repo.update_submodule_on_branch_cancellable(Path::new(&sub_path), &options, &cancel)
             .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
 }
 
 /// 同步子仓库的 URL 配置(git submodule sync)。
@@ -2067,6 +2097,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             glass::set_glass_regions,
+            #[cfg(target_os = "macos")]
+            glass::set_title_hidden,
             get_last_project,
             get_recent_projects,
             add_recent_project,

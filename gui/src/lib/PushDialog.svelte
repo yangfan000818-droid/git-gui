@@ -339,9 +339,9 @@
     cursor: default;
   }
   .pd-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -406,9 +406,9 @@
   .pd-diverged {
     margin: 6px 18px 0;
     padding: 8px 10px;
-    border: 1px solid rgba(247, 120, 139, 0.3);
+    border: 1px solid rgba(var(--error-rgb), 0.3);
     border-radius: 6px;
-    background: rgba(247, 120, 139, 0.08);
+    background: rgba(var(--error-rgb), 0.08);
   }
   .pd-diverged-head {
     margin: 0 0 4px;
@@ -454,7 +454,7 @@
     cursor: default;
   }
   .pd-btn-primary {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
     color: var(--accent-neon);
   }
@@ -463,8 +463,8 @@
     color: #000;
   }
   .pd-btn-danger {
-    background: rgba(247, 120, 139, 0.18);
-    border-color: rgba(247, 120, 139, 0.4);
+    background: rgba(var(--error-rgb), 0.18);
+    border-color: rgba(var(--error-rgb), 0.4);
     color: #fff;
   }
   .pd-btn-danger:hover:not(:disabled) {

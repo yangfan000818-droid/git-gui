@@ -105,6 +105,7 @@
     operating = false,
     onFileHistory,
     onBlame,
+    onClose,
   }: {
     files: FileDiff[];
     interactive?: boolean;
@@ -119,6 +120,7 @@
     operating?: boolean;
     onFileHistory?: (filePath: string) => void;
     onBlame?: (filePath: string) => void;
+    onClose?: () => void;
   } = $props();
 
   function hunkLines(h: Hunk): {
@@ -673,6 +675,14 @@
               title="查看 blame">blame</button
             >
           {/if}
+          {#if onClose}
+            <button
+              class="history-btn diff-close-btn"
+              onclick={onClose}
+              title="关闭右侧预览"
+              aria-label="关闭右侧预览">✕</button
+            >
+          {/if}
         </span>
       </div>
       {@render renderFileDiff(file)}
@@ -784,6 +794,15 @@
     border-color: var(--accent-cyan);
     color: var(--accent-cyan);
   }
+  .diff-close-btn {
+    padding: 4px 8px;
+    line-height: 1;
+  }
+  .diff-close-btn:hover {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: var(--danger-bg-soft);
+  }
   .diff-content {
     padding: 4px 0;
     overflow-x: auto;
@@ -880,17 +899,17 @@
   }
   .btn-stage {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
   .btn-stage:hover {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
   }
   .btn-unstage {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
   .btn-unstage:hover {
-    background: rgba(247, 120, 139, 0.1);
+    background: rgba(var(--error-rgb), 0.1);
   }
 
   .diff-line {

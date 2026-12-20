@@ -1,9 +1,12 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { emit } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { checkForUpdate } from "$lib/updateCheck";
   import { check } from "@tauri-apps/plugin-updater";
+  import { applyAppearance } from "$lib/appearance";
+  import type { AppearanceSettings } from "$lib/gitTypes";
 
   interface AppSettings {
     update_strategy: "Merge" | "Rebase";
@@ -63,6 +66,8 @@
   let loading = $state(true);
   let saving = $state(false);
   let error = $state("");
+  // 打开设置前的外观快照：取消 / Escape / 点击遮罩时完整回滚。
+  let originalAppearance = $state<AppearanceSettings | null>(null);
 
   // ── Windows Defender 排除引导 ──
   const isWindows =
@@ -158,9 +163,9 @@
     },
     {
       id: "transparent",
-      name: "透明深色",
+      name: "赛博透明",
       kind: "透明",
-      preview: ["#111820", "#BCC7D2", "#58A6FF", "#BC8CFF"],
+      preview: ["#050A16", "#00F0FF", "#FF2A85", "#00FF9F"],
     },
   ];
 
@@ -185,12 +190,41 @@
       aiLanguage = s.ai_language || "zh";
       aiMaxDiffChars = s.ai_max_diff_chars ?? 30000;
       aiGenerateBody = s.ai_generate_body ?? false;
+      originalAppearance = {
+        theme,
+        density,
+        font_size,
+        animations_enabled: animationsEnabled,
+        scanline_enabled: scanlineEnabled,
+        glow_intensity: glowIntensity,
+        background_transparency: backgroundTransparency,
+      };
     } catch (e) {
       error = String(e);
     } finally {
       loading = false;
     }
   });
+
+  // 打开设置后实时预览外观修改；取消时由 cancel() 回滚到 originalAppearance。
+  $effect(() => {
+    if (loading || !originalAppearance) return;
+    applyAppearance({
+      theme,
+      density,
+      font_size,
+      animations_enabled: animationsEnabled,
+      scanline_enabled: scanlineEnabled,
+      glow_intensity: glowIntensity,
+      background_transparency: backgroundTransparency,
+    });
+  });
+
+  function cancel() {
+    if (saving) return;
+    if (originalAppearance) applyAppearance(originalAppearance);
+    onClose();
+  }
 
   async function save() {
     saving = true;
@@ -227,6 +261,8 @@
           ? { Set: aiApiKey.trim() }
           : "Keep";
       await invoke("save_settings", { settings, keyUpdate });
+      applyAppearance(settings);
+      void emit("appearance-changed", settings).catch(() => {});
       onAppearanceChanged?.(settings);
       onClose();
     } catch (e) {
@@ -236,7 +272,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape") cancel();
   }
 
   // ── 手动检查更新 ──
@@ -288,7 +324,7 @@
   role="dialog"
   aria-modal="true"
   tabindex="-1"
-  onclick={onClose}
+  onclick={cancel}
   onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -296,7 +332,7 @@
   <div class="st-panel" onclick={(e) => e.stopPropagation()}>
     <div class="st-header">
       <h3>设置</h3>
-      <button class="st-close" onclick={onClose} aria-label="关闭">×</button>
+      <button class="st-close" onclick={cancel} aria-label="关闭">×</button>
     </div>
 
     {#if error}
@@ -336,7 +372,8 @@
           <fieldset class="st-group">
             <legend>🪟 背景透明度</legend>
             <p class="st-hint">
-              0% 为不透明，100% 为主背景完全透明。弹窗和菜单使用磨砂玻璃效果。
+              0% 为不透明，100% 为主背景完全透明；赛博 HUD
+              玻璃舱、弹窗与菜单使用磨砂玻璃与 45° 斜切角。
             </p>
             <div class="opacity-row">
               <input
@@ -667,7 +704,7 @@
         <button class="st-save" disabled={saving} onclick={save}>
           {saving ? "保存中…" : "保存"}
         </button>
-        <button class="st-cancel" disabled={saving} onclick={onClose}
+        <button class="st-cancel" disabled={saving} onclick={cancel}
           >取消</button
         >
       </div>
@@ -729,9 +766,9 @@
     background: var(--bg-hover);
   }
   .st-error {
-    background: rgba(247, 120, 139, 0.12);
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 20px;
     color: var(--color-error);
     font-size: var(--fs-sm, 12px);
@@ -967,7 +1004,7 @@
     background: #1a1a2e;
     border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
     border-radius: 6px;
-    color: var(--accent-cyan, #58a6ff);
+    color: var(--accent-cyan);
     font-family:
       "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
@@ -978,11 +1015,11 @@
     transition: border-color 0.15s;
   }
   .def-cmd:hover {
-    border-color: var(--accent-cyan, rgba(88, 166, 255, 0.5));
+    border-color: var(--accent-cyan);
   }
   .copied-msg {
     font-size: 11px;
-    color: #56d364;
+    color: var(--neon-text);
   }
 
   /* ── Glow 行 ── */
@@ -1012,7 +1049,7 @@
   }
   .ai-input:focus {
     outline: none;
-    border-color: var(--accent-cyan, #58a6ff);
+    border-color: var(--accent-cyan);
   }
   .ai-key-status {
     display: inline-block;

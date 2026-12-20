@@ -172,9 +172,9 @@
     color: var(--text-primary);
   }
   .cl-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -252,7 +252,7 @@
     background: var(--bg-hover);
   }
   .cl-danger {
-    background: rgba(247, 120, 139, 0.2);
+    background: rgba(var(--error-rgb), 0.2);
     border: none;
     border-radius: 6px;
     color: #fff;
@@ -261,7 +261,7 @@
     padding: 6px 16px;
   }
   .cl-danger:hover:not(:disabled) {
-    background: rgba(247, 120, 139, 0.3);
+    background: rgba(var(--error-rgb), 0.3);
   }
   .cl-danger:disabled {
     opacity: 0.4;

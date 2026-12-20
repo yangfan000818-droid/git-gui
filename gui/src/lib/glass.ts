@@ -17,8 +17,13 @@ export function watchGlassRegions() {
     const regions = panels.flatMap((panel) => {
       const { x, y, width, height } = panel.getBoundingClientRect();
       if (!width || !height) return [];
-      const radius = parseFloat(getComputedStyle(panel).borderTopLeftRadius);
-      return [{ x, y, width, height, radius }];
+      const style = getComputedStyle(panel);
+      const radius = parseFloat(style.borderTopLeftRadius) || 0;
+      // 仅透明赛博主题的斜切浮层定义 --glass-chamfer；其余主题为 0。
+      const rawChamfer = parseFloat(style.getPropertyValue("--glass-chamfer"));
+      const chamfer =
+        Number.isFinite(rawChamfer) && rawChamfer > 0 ? rawChamfer : 0;
+      return [{ x, y, width, height, radius, chamfer }];
     });
     const next = JSON.stringify(regions);
     if (next === previous) return;

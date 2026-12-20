@@ -263,9 +263,9 @@
     color: var(--text-primary);
   }
   .rm-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -305,8 +305,8 @@
     opacity: 0.5;
   }
   .rm-add-btn {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.12);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -387,7 +387,7 @@
     cursor: default;
   }
   .rm-save {
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
     color: var(--accent-neon);
   }
   .rm-del:hover:not(:disabled) {

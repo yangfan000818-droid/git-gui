@@ -269,9 +269,9 @@
     color: var(--text-primary);
   }
   .tv-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -309,8 +309,8 @@
     opacity: 0.5;
   }
   .tv-create-btn {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.12);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -418,8 +418,8 @@
   }
   .tv-pushall-btn {
     width: 100%;
-    background: rgba(88, 166, 255, 0.12);
-    border: 1px solid rgba(88, 166, 255, 0.2);
+    background: rgba(var(--cyan-rgb), 0.12);
+    border: 1px solid rgba(var(--cyan-rgb), 0.2);
     border-radius: 4px;
     color: var(--accent-cyan);
     cursor: pointer;
@@ -427,7 +427,7 @@
     padding: 6px 14px;
   }
   .tv-pushall-btn:hover:not(:disabled) {
-    background: rgba(88, 166, 255, 0.18);
+    background: rgba(var(--cyan-rgb), 0.18);
   }
   .tv-pushall-btn:disabled {
     opacity: 0.4;

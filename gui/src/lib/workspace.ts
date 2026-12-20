@@ -93,20 +93,24 @@ export type BranchUpdate =
 export async function updateTarget(
   target: UpdateTarget,
   options: object,
+  opId?: string,
 ): Promise<BranchUpdate> {
+  const op = opId ? { opId } : {};
   if (!target.parentPath) {
     return invoke<BranchUpdate>("update_workspace_root", {
       path: target.path,
       options,
+      ...op,
     });
   }
   const args = { path: target.parentPath, subPath: target.subRelPath };
   if (target.subStatus === "Uninitialized") {
-    await invoke("repo_submodule_update", args);
+    await invoke("repo_submodule_update", { ...args, ...op });
     return "Initialized";
   }
   return invoke<BranchUpdate>("repo_update_submodule_on_branch", {
     ...args,
     options,
+    ...op,
   });
 }

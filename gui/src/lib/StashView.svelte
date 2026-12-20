@@ -557,9 +557,9 @@
     color: var(--text-primary);
   }
   .sv-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -616,8 +616,8 @@
     opacity: 0.5;
   }
   .sv-create-btn {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.12);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -634,8 +634,8 @@
     cursor: default;
   }
   .sv-all-btn {
-    background: rgba(86, 211, 100, 0.06);
-    border: 1px solid rgba(86, 211, 100, 0.18);
+    background: rgba(var(--neon-rgb), 0.06);
+    border: 1px solid rgba(var(--neon-rgb), 0.18);
     border-radius: 4px;
     color: var(--text-secondary);
     cursor: pointer;
@@ -649,8 +649,8 @@
       color 0.15s;
   }
   .sv-all-btn:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.14);
-    border-color: rgba(86, 211, 100, 0.35);
+    background: rgba(var(--neon-rgb), 0.14);
+    border-color: rgba(var(--neon-rgb), 0.35);
     color: #fff;
   }
   .sv-all-btn:disabled {

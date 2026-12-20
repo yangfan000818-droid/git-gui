@@ -763,6 +763,15 @@ impl Repo {
         submodule::update_submodule(self, path)
     }
 
+    /// 同 [`Repo::submodule_update`],但支持经 `cancel` 中止进行中的更新。
+    pub fn submodule_update_cancellable(
+        &self,
+        path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        submodule::update_submodule_cancellable(self, path, cancel)
+    }
+
     /// 把子仓更新到它当前分支的 upstream 并留在该分支(对标 WebStorm,不 detach)。
     pub fn update_submodule_on_branch(
         &self,
@@ -772,9 +781,28 @@ impl Repo {
         update::update_submodule_on_branch(self, sub_path, opts)
     }
 
+    /// 同 [`Repo::update_submodule_on_branch`],但支持经 `cancel` 中止进行中的更新。
+    pub fn update_submodule_on_branch_cancellable(
+        &self,
+        sub_path: &Path,
+        opts: &UpdateOptions,
+        cancel: &CancelToken,
+    ) -> Result<SubmoduleUpdate, Error> {
+        update::update_submodule_on_branch_cancellable(self, sub_path, opts, cancel)
+    }
+
     /// 在当前分支更新独立仓库。无上游或游离 HEAD 时跳过。
     pub fn update_workspace_root(&self, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
         update::update_workspace_root(self, opts)
+    }
+
+    /// 同 [`Repo::update_workspace_root`],但支持经 `cancel` 中止进行中的更新。
+    pub fn update_workspace_root_cancellable(
+        &self,
+        opts: &UpdateOptions,
+        cancel: &CancelToken,
+    ) -> Result<SubmoduleUpdate, Error> {
+        update::update_workspace_root_cancellable(self, opts, cancel)
     }
 
     /// 同步子仓库的 URL 配置(git submodule sync)。

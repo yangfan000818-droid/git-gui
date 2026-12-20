@@ -798,8 +798,8 @@
     flex: 1;
   }
   .me-error {
-    background: #3a1d1d;
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--color-error);
@@ -865,7 +865,7 @@
     color: #fff;
   }
   .me-primary:hover:not(:disabled) {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
 
   /* 三栏 + 两条中缝的共用列模板 */
@@ -893,10 +893,10 @@
     border-bottom: 2px solid var(--border-default);
   }
   .head-ours {
-    border-bottom-color: var(--accent-neon, #56d364);
+    border-bottom-color: var(--accent-neon);
   }
   .head-theirs {
-    border-bottom-color: var(--accent-cyan, #58a6ff);
+    border-bottom-color: var(--accent-cyan);
   }
   .head-result {
     color: var(--text-primary);
@@ -905,11 +905,11 @@
   /* 表头色点:对应词级配色,一眼区分 ours(绿)/ theirs(青) */
   .head-ours::before {
     content: "● ";
-    color: var(--accent-neon, #56d364);
+    color: var(--accent-neon);
   }
   .head-theirs::before {
     content: "● ";
-    color: var(--accent-cyan, #58a6ff);
+    color: var(--accent-cyan);
   }
   .me-gut {
     background: var(--bg-surface);
@@ -948,10 +948,10 @@
   /* 冲突区的结果列可点击编辑:左侧淡青竖线 + hover 提示可交互 */
   .result-editable {
     cursor: pointer;
-    box-shadow: inset 2px 0 0 rgba(88, 166, 255, 0.35);
+    box-shadow: inset 2px 0 0 rgba(var(--cyan-rgb), 0.35);
   }
   .result-editable:hover {
-    background: rgba(88, 166, 255, 0.1);
+    background: rgba(var(--cyan-rgb), 0.1);
   }
   /* 未决块点了只定位不做决定,别用编辑光标误导 */
   .result-undecided {
@@ -959,7 +959,7 @@
   }
   /* 冲突导航跳到的 region:短暂高亮提示 */
   .region-focus {
-    outline: 2px solid var(--accent-cyan, #58a6ff);
+    outline: 2px solid var(--accent-cyan);
     outline-offset: -2px;
   }
 
@@ -1025,18 +1025,18 @@
   }
   /* 冲突已决:结果列左侧绿条 */
   .region-conflict.b-resolved .col-result {
-    box-shadow: inset 3px 0 0 var(--accent-neon, #56d364);
+    box-shadow: inset 3px 0 0 var(--accent-neon);
   }
   /* 单边改动:对标 WebStorm,统一蓝色(不分 ours/theirs);竖条朝中缝 */
   .region-oursonly .col-ours,
   .region-bothsame .col-ours {
-    background: rgba(88, 166, 255, 0.1);
-    box-shadow: inset -3px 0 0 rgba(88, 166, 255, 0.55);
+    background: rgba(var(--cyan-rgb), 0.1);
+    box-shadow: inset -3px 0 0 rgba(var(--cyan-rgb), 0.55);
   }
   .region-theirsonly .col-theirs,
   .region-bothsame .col-theirs {
-    background: rgba(88, 166, 255, 0.1);
-    box-shadow: inset 3px 0 0 rgba(88, 166, 255, 0.55);
+    background: rgba(var(--cyan-rgb), 0.1);
+    box-shadow: inset 3px 0 0 rgba(var(--cyan-rgb), 0.55);
   }
   .b-ignored .col {
     opacity: 0.4;
@@ -1094,7 +1094,7 @@
   .region-oursonly .wc,
   .region-theirsonly .wc,
   .region-bothsame .wc {
-    background: rgba(88, 166, 255, 0.3);
+    background: rgba(var(--cyan-rgb), 0.3);
     color: #cfe5ff;
   }
   .me-unresolved {

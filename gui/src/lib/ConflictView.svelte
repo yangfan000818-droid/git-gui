@@ -754,8 +754,8 @@
     font-size: 13px;
   }
   .cv-error {
-    background: #3a1d1d;
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--color-error);
@@ -791,11 +791,7 @@
   .cf-progress-bar {
     position: absolute;
     inset: 0 auto 0 0;
-    background: linear-gradient(
-      90deg,
-      var(--accent-neon, #56d364),
-      var(--accent-cyan, #58a6ff)
-    );
+    background: linear-gradient(90deg, var(--accent-neon), var(--accent-cyan));
     transition: width 0.25s ease;
   }
   .cf-progress-text {
@@ -881,11 +877,11 @@
     background: var(--bg-surface);
   }
   .cf-body .cf-row.sel {
-    background: rgba(88, 166, 255, 0.14);
+    background: rgba(var(--cyan-rgb), 0.14);
     box-shadow: inset 2px 0 0 var(--accent-cyan);
   }
   .cf-body .cf-row.row-sel {
-    background: rgba(247, 200, 90, 0.1);
+    background: rgba(var(--warn-soft-rgb), 0.1);
   }
   .cf-body .cf-row.done {
     opacity: 0.65;
@@ -982,7 +978,7 @@
     font-weight: 500;
   }
   .btn-act-merge:hover:not(:disabled) {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
 
   /* ── 编辑页 ── */
@@ -1043,14 +1039,14 @@
     cursor: pointer;
   }
   .btn-primary:hover:not(:disabled) {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
   .btn-primary:disabled {
     opacity: 0.4;
     cursor: default;
   }
   .btn-danger {
-    background: rgba(247, 120, 139, 0.2);
+    background: rgba(var(--error-rgb), 0.2);
     border: none;
     border-radius: 6px;
     color: #fff;
@@ -1059,7 +1055,7 @@
     cursor: pointer;
   }
   .btn-danger:hover:not(:disabled) {
-    background: rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.25);
   }
   .btn-danger:disabled {
     opacity: 0.4;

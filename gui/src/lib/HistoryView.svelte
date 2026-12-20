@@ -31,6 +31,13 @@
   import DiffView from "$lib/DiffView.svelte";
   import RebaseTodoView from "$lib/RebaseTodoView.svelte";
   import ReflogView from "$lib/ReflogView.svelte";
+  import {
+    beginSplitResize,
+    clampSplitWidth,
+    clearStoredWidth,
+    readStoredWidth,
+    storeWidth,
+  } from "$lib/split";
 
   // ── 类型（与 gitcore serde 对应） ──
   interface LogEntry {
@@ -575,6 +582,22 @@
     }
   }
 
+  function clearCommitSelection() {
+    if (operationInProgress) return;
+    detailRequest++;
+    selectedCommit = null;
+    detailLoading = false;
+    detailError = "";
+    operationError = "";
+    commitMsg = "";
+    commitDiffs = [];
+    submoduleRanges = {};
+    copied = false;
+    resetting = false;
+    tagging = false;
+    rebasing = false;
+  }
+
   // 对该提交里的每个子模块指针变化,取其 old..new 区间的子仓提交(失败则只显示指针)。
   async function loadSubmoduleRanges(
     repoPath: string,
@@ -765,11 +788,77 @@
     }
   }
 
+  // 赛博透明主题：跟随 body[data-theme] 切换 SVG 分支图霓虹色板。
+  let isTransparent = $state(false);
+  onMount(() => {
+    const syncTheme = () => {
+      isTransparent = document.body.dataset.theme === "transparent";
+    };
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  });
+
+  // ── 可拖拽分栏宽度（提交列表 / 详情）──
+  const HISTORY_SPLIT_KEY = "gitsail.split.history.width";
+  const HISTORY_SPLIT_MIN = 220;
+  const HISTORY_SPLIT_MAX = 720;
+  let commitListWidth = $state<number | null>(
+    readStoredWidth(HISTORY_SPLIT_KEY, HISTORY_SPLIT_MIN, HISTORY_SPLIT_MAX),
+  );
+  function historySplitMax(el: HTMLElement): number {
+    return Math.max(
+      HISTORY_SPLIT_MIN + 60,
+      Math.min(HISTORY_SPLIT_MAX, el.clientWidth - 280),
+    );
+  }
+  function startHistoryResize(e: PointerEvent) {
+    const handle = e.currentTarget as HTMLElement;
+    const split = handle.parentElement;
+    const list = split?.querySelector<HTMLElement>(".commit-list");
+    if (!split || !list) return;
+    beginSplitResize({
+      event: e,
+      startWidth: list.getBoundingClientRect().width,
+      min: HISTORY_SPLIT_MIN,
+      max: () => historySplitMax(split),
+      onResize: (w) => (commitListWidth = w),
+      onEnd: (w) => {
+        commitListWidth = w;
+        storeWidth(HISTORY_SPLIT_KEY, w);
+      },
+    });
+  }
+  function resetHistoryWidth() {
+    commitListWidth = null;
+    clearStoredWidth(HISTORY_SPLIT_KEY);
+  }
+  function nudgeHistoryWidth(delta: number) {
+    const handle = document.querySelector<HTMLElement>(
+      ".split-handle[data-split='history']",
+    );
+    const split = handle?.parentElement;
+    const list = split?.querySelector<HTMLElement>(".commit-list");
+    if (!split || !list) return;
+    const base = commitListWidth ?? list.getBoundingClientRect().width;
+    const next = clampSplitWidth(
+      base + delta,
+      HISTORY_SPLIT_MIN,
+      historySplitMax(split),
+    );
+    commitListWidth = next;
+    storeWidth(HISTORY_SPLIT_KEY, next);
+  }
+
   // ── SVG 图常量 ──
   const ROW_H = 44; // 单仓/合并统一行高(两行布局)
-  const LANE_W = 16;
-  const NODE_R = 5;
-  const STRIPE_PAD = 9; // 多仓图态最左留白,给 root stripe 与车道拉开间距
+  const LANE_W = 10;
+  const NODE_R = 3.25;
+  const STRIPE_PAD = 4; // 多仓图态最左留白,给 root stripe(2px) 与车道拉开间距
 
   const LANE_COLORS = [
     "#56D364", // soft green
@@ -784,8 +873,23 @@
     "#7EE787", // pale green
   ];
 
+  // 赛博透明主题的霓虹蓝粉色板（电青 / 品红 / 酸绿 / 琥珀 / 全息紫）。
+  const CYBER_LANE_COLORS = [
+    "#00F0FF",
+    "#FF2A85",
+    "#00FF9F",
+    "#FCEE0A",
+    "#B026FF",
+    "#4D7CFF",
+    "#FF6EC7",
+    "#5CF2FF",
+    "#C8FF00",
+    "#FF9F43",
+  ];
+
   function laneColor(lane: number): string {
-    return LANE_COLORS[lane % LANE_COLORS.length];
+    const palette = isTransparent ? CYBER_LANE_COLORS : LANE_COLORS;
+    return palette[lane % palette.length];
   }
 
   // 多仓图态整体右移 STRIPE_PAD,给最左 root stripe 留白(单仓 graphMode=false 不偏移)。
@@ -795,7 +899,8 @@
 
   // ── 上色:单仓按 lane、多仓按 root ──
   function rootColor(i: number): string {
-    return LANE_COLORS[i % LANE_COLORS.length];
+    const palette = isTransparent ? CYBER_LANE_COLORS : LANE_COLORS;
+    return palette[i % palette.length];
   }
   // 多仓图态:有子仓且非筛选(筛选退化为线性 chip 列表);等价 hasSub && !filtering。
   let graphMode = $derived(hasSub && authorFilter === "" && grepFilter === "");
@@ -999,17 +1104,20 @@
 
   <div class="split">
     <!-- ── 左侧:提交列表 + SVG 图 ── -->
-    <aside class="commit-list">
+    <aside
+      class="commit-list"
+      style={commitListWidth !== null ? `width:${commitListWidth}px` : ""}
+    >
       <div class="list-header">
         <span class="list-title">提交历史 ({rowCount})</span>
         {#if hasSub && allRoots.length > 1}
           <details class="root-picker" bind:this={rootPicker}>
             <summary
               class:partial={focusedRoots !== null}
-              title="选择要高亮的仓库和子模块"
+              title="筛选高亮显示的仓库和子模块"
             >
               <span class="root-colors" aria-hidden="true">
-                {#each allRoots.slice(0, 10) as root (root.index)}
+                {#each allRoots.slice(0, 5) as root (root.index)}
                   <span
                     class="dot"
                     class:off={!isFocused(root.index)}
@@ -1017,8 +1125,7 @@
                   ></span>
                 {/each}
               </span>
-              仓库聚焦 {focusedRoots?.length ??
-                allRoots.length}/{allRoots.length}
+              聚焦 {focusedRoots?.length ?? allRoots.length}/{allRoots.length}
             </summary>
             <div class="root-menu">
               <div class="root-toolbar">
@@ -1191,7 +1298,7 @@
                   <path
                     d={edgePath(edge, gi)}
                     stroke={d.edgeColors[ei]}
-                    stroke-width="1.5"
+                    stroke-width="1.4"
                     fill="none"
                     stroke-linecap="round"
                     opacity={d.edgeFocused[ei] ? 1 : 0.18}
@@ -1210,6 +1317,8 @@
                   stroke={d.nodeColor}
                   stroke-width="1"
                   opacity={d.focused ? 1 : 0.22}
+                  class:active={selectedCommit?.full_sha === d.entry.full_sha &&
+                    selectedRepoPath === d.repoPath}
                 />
               {/each}
             </svg>
@@ -1252,6 +1361,28 @@
       {/if}
     </aside>
 
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="split-handle"
+      data-split="history"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整提交列表宽度"
+      tabindex="0"
+      onpointerdown={startHistoryResize}
+      ondblclick={resetHistoryWidth}
+      onkeydown={(e) => {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          nudgeHistoryWidth(-16);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          nudgeHistoryWidth(16);
+        }
+      }}
+    ></div>
+
     <!-- ── 右侧:提交详情 ── -->
     <section class="detail-view">
       {#if selectedCommit}
@@ -1259,6 +1390,13 @@
         <div class="commit-header">
           <div class="commit-title-row">
             <h3 class="commit-title">{selectedCommit.message}</h3>
+            <button
+              class="detail-close-btn"
+              disabled={operationInProgress}
+              onclick={clearCommitSelection}
+              title="关闭右侧详情"
+              aria-label="关闭右侧详情">✕</button
+            >
           </div>
           <div class="commit-meta">
             {#if selectedRepoLabel}
@@ -1500,8 +1638,6 @@
             </div>
           {/if}
         {/if}
-      {:else}
-        <p class="muted placeholder">← 选择左侧提交查看详情</p>
       {/if}
     </section>
   </div>
@@ -1544,8 +1680,8 @@
   .error {
     max-height: 15vh;
     overflow: auto;
-    background: rgba(247, 120, 139, 0.12);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 14px;
     color: var(--color-error);
     white-space: pre-wrap;
@@ -1570,11 +1706,11 @@
   }
   .list-header {
     position: relative;
-    gap: 8px;
+    gap: 6px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
+    padding: 8px 10px;
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
   }
@@ -1584,6 +1720,8 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .btn-load-more {
     background: var(--bg-hover);
@@ -1605,8 +1743,8 @@
   /* ── 筛选栏 ── */
   .filter-row {
     display: flex;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: 6px;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
   }
@@ -1618,7 +1756,7 @@
     border-radius: 4px;
     color: var(--text-primary);
     font-size: 12px;
-    padding: 4px 8px;
+    padding: 4px 6px;
   }
   .filter-input:focus {
     outline: none;
@@ -1628,7 +1766,8 @@
     color: var(--text-muted);
   }
   .branch-select {
-    flex: 0 0 110px;
+    flex: 0 1 88px;
+    min-width: 72px;
     cursor: pointer;
     appearance: auto;
   }
@@ -1639,6 +1778,7 @@
     flex: 1;
     overflow-y: auto;
     overflow-x: hidden;
+    overscroll-behavior: contain;
   }
 
   .graph-svg {
@@ -1656,7 +1796,7 @@
     overflow-x: auto;
   }
   .log-scroll.multi .info-rows {
-    min-width: 220px;
+    min-width: 200px;
   }
 
   .log-row {
@@ -1664,7 +1804,7 @@
     flex-direction: column;
     justify-content: center;
     gap: 2px;
-    padding: 5px 8px;
+    padding: 5px 8px 5px 4px;
     cursor: pointer;
     font-family:
       "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1679,7 +1819,7 @@
     cursor: pointer;
   }
   .log-row.selected {
-    background: rgba(88, 166, 255, 0.15);
+    background: rgba(var(--cyan-rgb), 0.15);
   }
   /* 多仓聚焦:未聚焦仓的提交行灰显(仍在位、可点选);选中/hover 时恢复清晰。 */
   .dimmed {
@@ -1736,14 +1876,14 @@
     max-width: 120px;
     overflow: hidden;
     text-overflow: ellipsis;
-    background: rgba(188, 140, 255, 0.14);
-    color: #c49ae2;
+    background: rgba(var(--purple-rgb), 0.14);
+    color: var(--purple-text);
     font-size: 10px;
     border-radius: 4px;
     padding: 1px 6px;
   }
   .repo-chip.repo-main {
-    background: rgba(88, 166, 255, 0.14);
+    background: rgba(var(--cyan-rgb), 0.14);
     color: var(--accent-cyan);
   }
 
@@ -1751,14 +1891,14 @@
   .root-picker summary {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     list-style: none;
     white-space: nowrap;
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: var(--text-primary);
     background: var(--bg-surface);
-    padding: 3px 9px;
+    padding: 3px 7px;
     border: 1px solid var(--border-default);
     border-radius: 4px;
     cursor: pointer;
@@ -1898,7 +2038,7 @@
     background: var(--bg-surface);
   }
   .merged-row.selected {
-    background: rgba(88, 166, 255, 0.15);
+    background: rgba(var(--cyan-rgb), 0.15);
   }
   .mr-top {
     display: flex;
@@ -1934,7 +2074,7 @@
   .meta-repo {
     font-family:
       "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #c49ae2;
+    color: var(--purple-text);
     font-size: 11px;
     word-break: break-all;
   }
@@ -1943,17 +2083,39 @@
   .detail-view {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 16px 20px;
-  }
-  .placeholder {
-    margin-top: 40px;
-    text-align: center;
   }
   .commit-header {
     margin-bottom: 16px;
   }
   .commit-title-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
     margin-bottom: 4px;
+  }
+  .detail-close-btn {
+    flex-shrink: 0;
+    padding: 3px 8px;
+    font-size: 12px;
+    line-height: 1;
+    background: transparent;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .detail-close-btn:hover:not(:disabled) {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: var(--danger-bg-soft);
+  }
+  .detail-close-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
   .commit-title {
     margin: 0;
@@ -1973,7 +2135,7 @@
   }
   .btn-action {
     background: transparent;
-    border: 1px solid rgba(88, 166, 255, 0.3);
+    border: 1px solid rgba(var(--cyan-rgb), 0.3);
     border-radius: 4px;
     color: var(--accent-cyan);
     cursor: pointer;
@@ -1982,7 +2144,7 @@
     transition: all 0.15s;
   }
   .btn-action:hover:not(:disabled) {
-    background: rgba(88, 166, 255, 0.15);
+    background: rgba(var(--cyan-rgb), 0.15);
     border-color: var(--accent-cyan);
   }
   .btn-action:disabled {
@@ -1990,21 +2152,21 @@
     cursor: not-allowed;
   }
   .btn-reset {
-    border-color: rgba(227, 179, 65, 0.3);
+    border-color: rgba(var(--gold-rgb), 0.3);
     color: var(--accent-gold);
   }
   .btn-reset:hover:not(:disabled) {
-    background: rgba(227, 179, 65, 0.12);
+    background: rgba(var(--gold-rgb), 0.12);
     border-color: var(--accent-gold);
   }
   .btn-reset.active {
-    background: rgba(227, 179, 65, 0.2);
+    background: rgba(var(--gold-rgb), 0.2);
   }
 
   /* ── 重置面板 ── */
   .reset-panel {
     background: var(--bg-elevated);
-    border: 1px solid rgba(227, 179, 65, 0.15);
+    border: 1px solid rgba(var(--gold-rgb), 0.15);
     border-radius: 6px;
     padding: 12px 14px;
     margin-bottom: 14px;
@@ -2053,8 +2215,8 @@
     margin-top: 10px;
   }
   .btn-reset-confirm {
-    background: rgba(227, 179, 65, 0.12);
-    border: 1px solid rgba(227, 179, 65, 0.25);
+    background: rgba(var(--gold-rgb), 0.12);
+    border: 1px solid rgba(var(--gold-rgb), 0.25);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -2062,11 +2224,11 @@
     padding: 5px 14px;
   }
   .btn-reset-confirm:hover:not(:disabled) {
-    background: rgba(227, 179, 65, 0.18);
+    background: rgba(var(--gold-rgb), 0.18);
   }
   .btn-reset-confirm.danger {
-    background: rgba(247, 120, 139, 0.25);
-    border-color: rgba(247, 120, 139, 0.4);
+    background: rgba(var(--error-rgb), 0.25);
+    border-color: rgba(var(--error-rgb), 0.4);
   }
   .btn-reset-confirm.danger:hover:not(:disabled) {
     background: var(--color-error);
@@ -2088,21 +2250,21 @@
     background: var(--bg-hover);
   }
   .btn-tag {
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
     color: var(--accent-neon);
   }
   .btn-tag:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
   }
   .btn-tag.active {
-    background: rgba(86, 211, 100, 0.2);
+    background: rgba(var(--neon-rgb), 0.2);
   }
 
   /* ── 打 Tag 面板 ── */
   .tag-panel {
     background: var(--bg-elevated);
-    border: 1px solid rgba(86, 211, 100, 0.15);
+    border: 1px solid rgba(var(--neon-rgb), 0.15);
     border-radius: 6px;
     padding: 12px 14px;
     margin-bottom: 14px;
@@ -2147,8 +2309,8 @@
     margin-top: 10px;
   }
   .btn-tag-confirm {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.25);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.25);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -2156,7 +2318,7 @@
     padding: 5px 14px;
   }
   .btn-tag-confirm:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.18);
+    background: rgba(var(--neon-rgb), 0.18);
   }
   .btn-tag-confirm:disabled {
     opacity: 0.5;
@@ -2260,8 +2422,8 @@
     font-size: 12px;
   }
   .sub-tag {
-    background: rgba(188, 140, 255, 0.12);
-    color: #c49ae2;
+    background: rgba(var(--purple-rgb), 0.12);
+    color: var(--purple-text);
     font-size: 10px;
     border-radius: 4px;
     padding: 1px 6px;

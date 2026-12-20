@@ -1,8 +1,16 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { applyTitleBar } from "$lib/titleBar";
+  import { applyAppearance } from "$lib/appearance";
   import { watchGlassRegions } from "$lib/glass";
+  import { installCyberEffects } from "$lib/cyberEffects";
+  import {
+    beginSplitResize,
+    clampSplitWidth,
+    clearStoredWidth,
+    readStoredWidth,
+    storeWidth,
+  } from "$lib/split";
   import { hasPendingConflict } from "$lib/conflictState";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
@@ -71,26 +79,8 @@
   } from "$lib/workspace";
   import "../lib/themes.css";
 
-  function applyAppearance(s: AppearanceSettings) {
-    const body = document.body;
-    body.setAttribute("data-theme", s.theme || "neon-dark");
-    body.setAttribute("data-density", s.density || "comfortable");
-    body.setAttribute("data-font-size", s.font_size || "medium");
-    body.setAttribute(
-      "data-animations",
-      s.animations_enabled ? "true" : "false",
-    );
-    body.setAttribute("data-scanline", s.scanline_enabled ? "true" : "false");
-    body.setAttribute("data-glow", s.glow_intensity || "medium");
-    const transparency = Math.min(
-      100,
-      Math.max(0, s.background_transparency ?? 30),
-    );
-    body.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-    applyTitleBar(s.theme);
-  }
-
   onMount(watchGlassRegions);
+  onMount(installCyberEffects);
 
   // 启动时加载外观设置
   onMount(async () => {
@@ -121,6 +111,69 @@
       error = `读取 AI 设置失败:${String(e)}`;
     }
   });
+
+  // ── 赛博 Logo 微故障（刷新触发，150ms 后自动消失）──
+  let logoGlitch = $state(false);
+  let logoGlitchTimer: ReturnType<typeof setTimeout> | null = null;
+  function pulseLogo() {
+    logoGlitch = true;
+    if (logoGlitchTimer) clearTimeout(logoGlitchTimer);
+    logoGlitchTimer = setTimeout(() => {
+      logoGlitch = false;
+      logoGlitchTimer = null;
+    }, 160);
+  }
+
+  // ── 可拖拽分栏宽度（持久化到 localStorage，双击复位）──
+  const CHANGES_SPLIT_KEY = "gitsail.split.changes.width";
+  const CHANGES_SPLIT_MIN = 200;
+  const CHANGES_SPLIT_MAX = 640;
+  let fileListWidth = $state<number | null>(
+    readStoredWidth(CHANGES_SPLIT_KEY, CHANGES_SPLIT_MIN, CHANGES_SPLIT_MAX),
+  );
+  function changesSplitMax(el: HTMLElement): number {
+    return Math.max(
+      CHANGES_SPLIT_MIN + 60,
+      Math.min(CHANGES_SPLIT_MAX, el.clientWidth - 300),
+    );
+  }
+  function startChangesResize(e: PointerEvent) {
+    const handle = e.currentTarget as HTMLElement;
+    const split = handle.parentElement;
+    const list = split?.querySelector<HTMLElement>(".file-list");
+    if (!split || !list) return;
+    beginSplitResize({
+      event: e,
+      startWidth: list.getBoundingClientRect().width,
+      min: CHANGES_SPLIT_MIN,
+      max: () => changesSplitMax(split),
+      onResize: (w) => (fileListWidth = w),
+      onEnd: (w) => {
+        fileListWidth = w;
+        storeWidth(CHANGES_SPLIT_KEY, w);
+      },
+    });
+  }
+  function resetChangesWidth() {
+    fileListWidth = null;
+    clearStoredWidth(CHANGES_SPLIT_KEY);
+  }
+  function nudgeChangesWidth(delta: number) {
+    const handle = document.querySelector<HTMLElement>(
+      ".split-handle[data-split='changes']",
+    );
+    const split = handle?.parentElement;
+    const list = split?.querySelector<HTMLElement>(".file-list");
+    if (!split || !list) return;
+    const base = fileListWidth ?? list.getBoundingClientRect().width;
+    const next = clampSplitWidth(
+      base + delta,
+      CHANGES_SPLIT_MIN,
+      changesSplitMax(split),
+    );
+    fileListWidth = next;
+    storeWidth(CHANGES_SPLIT_KEY, next);
+  }
 
   // ── 状态 ──
   let project = $state<Project | null>(null);
@@ -168,15 +221,18 @@
     resolve: (proceed: boolean) => void;
   } | null>(null);
 
+  let toastSeq = 0;
   let toast = $state<{
+    id: number;
     message: string;
     kind: ToastKind;
     duration: number;
+    closable?: boolean;
     action?: { label: string; onAction: () => void };
   } | null>(null);
 
   function showToast(message: string, kind: ToastKind, duration = 3500) {
-    toast = { message, kind, duration };
+    toast = { id: ++toastSeq, message, kind, duration };
   }
 
   function closeToast() {
@@ -187,6 +243,7 @@
   // 凭据由后端操作返回、仅存内存、单次有效;新 toast 顶掉旧的即失去入口(reflog 兜底)。
   function showUndoToast(repoPath: string, message: string, action: unknown) {
     toast = {
+      id: ++toastSeq,
       message,
       kind: "success",
       duration: 8000,
@@ -1101,7 +1158,36 @@
     title: string;
   }) {
     operating = true;
-    showToast(opts.title + "…", "info", 0);
+    let cancelled = false;
+    let activeOpId = "";
+    const progressToastId = ++toastSeq;
+
+    function cancelSilentUpdate() {
+      if (cancelled) return;
+      cancelled = true;
+      toast = {
+        id: progressToastId,
+        message: `正在取消${opts.title}…`,
+        kind: "info",
+        duration: 0,
+        closable: false,
+      };
+      if (activeOpId) void invoke("cancel_op", { opId: activeOpId });
+    }
+
+    function showProgress(message: string) {
+      if (cancelled) return;
+      toast = {
+        id: progressToastId,
+        message,
+        kind: "info",
+        duration: 0,
+        closable: false,
+        action: { label: "取消", onAction: cancelSilentUpdate },
+      };
+    }
+
+    showProgress(opts.title + "…");
     let strategy: "Merge" | "Rebase" = "Merge";
     let ignoreWhitespace = true;
     try {
@@ -1125,20 +1211,35 @@
 
     try {
       // 主仓更新(仅子仓模式跳过)。
-      if (!opts.subsOnly) {
-        const outcome = await invoke<
+      if (!opts.subsOnly && !cancelled) {
+        activeOpId = crypto.randomUUID();
+        let outcome:
           | "AlreadyUpToDate"
           | "Resolved"
           | { FastForwarded: { commits: number } }
           | { Integrated: { commits: number; strategy: string } }
           | { Conflicted: { files: string[]; autostash: unknown } }
           | { StashRestoreConflict: { files: string[] } }
-          | { SubmoduleSyncFailed: { error: string } }
-        >("execute_update", {
-          path: opts.path,
-          opId: crypto.randomUUID(),
-          options,
-        });
+          | { SubmoduleSyncFailed: { error: string } };
+        try {
+          outcome = await invoke("execute_update", {
+            path: opts.path,
+            opId: activeOpId,
+            options,
+          });
+        } catch (e) {
+          if (cancelled && String(e) === "操作已取消") {
+            showToast("已取消更新", "info", 2500);
+            return;
+          }
+          throw e;
+        } finally {
+          activeOpId = "";
+        }
+        if (cancelled) {
+          showToast("已取消更新", "info", 2500);
+          return;
+        }
         if (
           typeof outcome === "object" &&
           ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
@@ -1157,8 +1258,16 @@
 
       // 逐个更新子仓(同 UpdateView.processSubmodulesFrom 逻辑)。
       for (const [index, sub] of opts.submodules.entries()) {
+        if (cancelled) break;
+        const progressLabel =
+          opts.submodules.length > 1
+            ? `${opts.title} (${index + 1}/${opts.submodules.length} · ${sub.label})…`
+            : `${opts.title}…`;
+        showProgress(progressLabel);
+        activeOpId = crypto.randomUUID();
         try {
-          const r = await updateTarget(sub, options);
+          const r = await updateTarget(sub, options, activeOpId);
+          if (cancelled) break;
           if (typeof r === "object" && !("Updated" in r)) {
             // 主仓及之前的目标已经处理完毕,弹窗从当前冲突仓开始续跑。
             updateSubmodules = opts.submodules.slice(index);
@@ -1173,9 +1282,24 @@
           lines.push(sub.label + "：" + d);
           if (d.includes("跳过")) hasWarn = true;
         } catch (e) {
+          if (cancelled && String(e) === "操作已取消") break;
           lines.push(sub.label + "：更新失败 " + String(e));
           hasWarn = true;
+        } finally {
+          activeOpId = "";
         }
+      }
+
+      if (cancelled) {
+        showToast(
+          lines.length
+            ? `已取消剩余更新（已完成 ${lines.length} 项）:\n` +
+                lines.join("\n")
+            : "已取消更新",
+          "info",
+          lines.length ? 5000 : 2500,
+        );
+        return;
       }
 
       showToast(
@@ -1384,11 +1508,54 @@
     rejected: RepoView[],
     lines: string[],
   ) {
-    showToast("正在更新后推送…", "info", 0);
+    let cancelled = false;
+    let activeOpId = "";
+    const progressToastId = ++toastSeq;
+
+    function cancelBatch() {
+      if (cancelled) return;
+      cancelled = true;
+      toast = {
+        id: progressToastId,
+        message: "正在取消更新后推送…",
+        kind: "info",
+        duration: 0,
+        closable: false,
+      };
+      if (activeOpId) void invoke("cancel_op", { opId: activeOpId });
+    }
+
+    function showProgress(message: string) {
+      if (cancelled) return;
+      toast = {
+        id: progressToastId,
+        message,
+        kind: "info",
+        duration: 0,
+        closable: false,
+        action: { label: "取消", onAction: cancelBatch },
+      };
+    }
+
+    showProgress("正在更新后推送…");
     const resultLines: string[] = [];
     let conflictHit = false;
-    for (const repo of rejected) {
-      const line = await silentUpdateThenPushOne(repo);
+    for (const [index, repo] of rejected.entries()) {
+      if (cancelled) break;
+      showProgress(
+        rejected.length > 1
+          ? `正在更新后推送 (${index + 1}/${rejected.length} · ${repo.label})…`
+          : "正在更新后推送…",
+      );
+      const opId = crypto.randomUUID();
+      activeOpId = opId;
+      let line: string | null;
+      try {
+        line = await silentUpdateThenPushOne(repo, opId, () => cancelled);
+      } finally {
+        activeOpId = "";
+      }
+      if (cancelled) break;
       if (line === null) {
         // 冲突:UpdateView 已弹出,停止批量(避免连环弹窗)。
         resultLines.push(`${repo.label}：冲突,已打开解决窗口`);
@@ -1398,7 +1565,16 @@
       resultLines.push(`${repo.label}：${line}`);
     }
     closeToast();
-    if (conflictHit) {
+    if (cancelled) {
+      const all = lines.concat(resultLines);
+      showToast(
+        all.length
+          ? "已取消剩余更新后推送:\n" + all.join("\n")
+          : "已取消更新后推送",
+        "info",
+        all.length ? 5000 : 2500,
+      );
+    } else if (conflictHit) {
       // 冲突弹窗已开,部分结果以 toast 提示(解决后 UpdateView 有自己的结果汇总)。
       showToast(
         "部分推送结果:\n" + lines.concat(resultLines).join("\n"),
@@ -1421,6 +1597,8 @@
   // 返回结果行;冲突返回 null(调用方应停止批量)。
   async function silentUpdateThenPushOne(
     repo: RepoView,
+    opId: string,
+    isCancelled: () => boolean,
   ): Promise<string | null> {
     let strategy: "Merge" | "Rebase" = "Merge";
     let ignoreWhitespace = true;
@@ -1451,9 +1629,10 @@
         | { SubmoduleSyncFailed: { error: string } }
       >("execute_update", {
         path: repo.path,
-        opId: crypto.randomUUID(),
+        opId,
         options,
       });
+      if (isCancelled()) return "已取消";
       if (
         typeof outcome === "object" &&
         ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
@@ -1473,6 +1652,7 @@
         return "更新成功，推送失败，当前分支没有 upstream";
       return "更新成功，推送失败，远端再次领先";
     } catch (e) {
+      if (isCancelled() && String(e) === "操作已取消") return "已取消";
       return `失败:${String(e)}`;
     }
   }
@@ -1581,176 +1761,187 @@
   <!-- ── git 凭据询问弹框(git / ssh 需要账号密码时由后端推送) ── -->
   <AskpassDialog />
 
-  <!-- ── 顶栏 ── -->
-  <header class="topbar" data-tauri-drag-region="deep">
-    <span class="logo">GitSail</span>
-    <div class="path-bar">
-      {#if project}
-        <button
-          class="current-path"
-          onclick={toggleProjectPicker}
-          disabled={loading || operating || generating}
-          title="点击切换项目 · {project.path}"
-          >{repoLabel(project.path)}{workspace
-            ? " · " +
-              (repos.length - submodules.length) +
-              " 个仓库" +
-              (submodules.length ? " · " + submodules.length + " 个子模块" : "")
-            : ""}</button
-        >
-        <button
-          class="btn-refresh"
-          onclick={refresh}
-          disabled={loading || operating}
-          title="刷新所有仓库（含子仓库的外部改动）">↻</button
-        >
-      {:else}
-        <button
-          class="current-path-empty"
-          onclick={toggleProjectPicker}
-          disabled={loading}>选择项目…</button
-        >
-      {/if}
-    </div>
-    {#if project && repos.length}
-      <div class="remote-actions">
-        <!-- 日常主操作常驻可见,不埋进菜单 -->
-        <button
-          class="btn-remote"
-          disabled={loading || operating}
-          title="将各仓库更新到各自远程最新提交"
-          onclick={openUpdateAll}>全部更新</button
-        >
-        <button
-          class="btn-remote"
-          disabled={loading || operating || !repos.some((r) => r.ahead > 0)}
-          title="将各仓库推送到各自远程"
-          onclick={doPushAll}>全部推送</button
-        >
-        <!-- 次要操作收进「⋯ 更多」,给顶栏减负 -->
-        <div class="more-wrap">
+  <!-- ── 顶栏 / 标签栏（透明赛博主题下融合为指挥桥）── -->
+  <div
+    class="command-deck"
+    class:cyber-busy={loading || operating || generating}
+    data-tauri-drag-region
+  >
+    <header class="topbar" data-tauri-drag-region="deep">
+      <span class="logo" class:logo-glitch={logoGlitch}>GitSail</span>
+      <div class="path-bar">
+        {#if project}
+          <button
+            class="current-path"
+            onclick={toggleProjectPicker}
+            disabled={loading || operating || generating}
+            title="点击切换项目 · {project.path}"
+            >{repoLabel(project.path)}{workspace
+              ? " · " +
+                (repos.length - submodules.length) +
+                " 个仓库" +
+                (submodules.length
+                  ? " · " + submodules.length + " 个子模块"
+                  : "")
+              : ""}</button
+          >
+          <button
+            class="btn-refresh"
+            onclick={() => {
+              pulseLogo();
+              refresh();
+            }}
+            disabled={loading || operating}
+            title="刷新所有仓库（含子仓库的外部改动）">↻</button
+          >
+        {:else}
+          <button
+            class="current-path-empty"
+            onclick={toggleProjectPicker}
+            disabled={loading}>选择项目…</button
+          >
+        {/if}
+      </div>
+      {#if project && repos.length}
+        <div class="remote-actions">
+          <!-- 日常主操作常驻可见,不埋进菜单 -->
           <button
             class="btn-remote"
-            class:active={showMore}
             disabled={loading || operating}
-            title="更多操作：Stash / Tags / 远程仓库"
-            onclick={() => (showMore = !showMore)}>⋯ 更多</button
+            title="将各仓库更新到各自远程最新提交"
+            onclick={openUpdateAll}>全部更新</button
           >
-          {#if showMore}
-            <!-- 点击空白处关闭菜单 -->
+          <button
+            class="btn-remote"
+            disabled={loading || operating || !repos.some((r) => r.ahead > 0)}
+            title="将各仓库推送到各自远程"
+            onclick={doPushAll}>全部推送</button
+          >
+          <!-- 次要操作收进「⋯ 更多」,给顶栏减负 -->
+          <div class="more-wrap">
             <button
-              class="more-backdrop"
-              aria-label="关闭菜单"
-              tabindex="-1"
-              onclick={() => (showMore = false)}
-            ></button>
-            <div class="more-menu" role="menu">
-              {#if !workspace || submodules.length}
+              class="btn-remote"
+              class:active={showMore}
+              disabled={loading || operating}
+              title="更多操作：Stash / Tags / 远程仓库"
+              onclick={() => (showMore = !showMore)}>⋯ 更多</button
+            >
+            {#if showMore}
+              <!-- 点击空白处关闭菜单 -->
+              <button
+                class="more-backdrop"
+                aria-label="关闭菜单"
+                tabindex="-1"
+                onclick={() => (showMore = false)}
+              ></button>
+              <div class="more-menu" role="menu">
+                {#if !workspace || submodules.length}
+                  <button
+                    class="more-item"
+                    role="menuitem"
+                    disabled={!submodules.some(
+                      (repo) => repo.subStatus !== "Unavailable",
+                    )}
+                    title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
+                    onclick={() => {
+                      showMore = false;
+                      openUpdate(submodules, "更新子仓库");
+                    }}>更新子仓库</button
+                  >
+                {/if}
                 <button
                   class="more-item"
+                  disabled={!activeRepo}
                   role="menuitem"
-                  disabled={!submodules.some(
-                    (repo) => repo.subStatus !== "Unavailable",
-                  )}
-                  title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
+                  title="储藏管理：把工作区改动暂存起来，或应用/弹出/丢弃已有储藏（git stash）"
                   onclick={() => {
                     showMore = false;
-                    openUpdate(submodules, "更新子仓库");
-                  }}>更新子仓库</button
+                    showStash = true;
+                  }}>Stash</button
                 >
-              {/if}
-              <button
-                class="more-item"
-                disabled={!activeRepo}
-                role="menuitem"
-                title="储藏管理：把工作区改动暂存起来，或应用/弹出/丢弃已有储藏（git stash）"
-                onclick={() => {
-                  showMore = false;
-                  showStash = true;
-                }}>Stash</button
-              >
-              <button
-                class="more-item"
-                disabled={!activeRepo}
-                role="menuitem"
-                title="标签管理：列出/删除/推送 tag，或在 HEAD 创建 tag（git tag）"
-                onclick={() => {
-                  showMore = false;
-                  showTags = true;
-                }}>Tags</button
-              >
-              <button
-                class="more-item"
-                disabled={!activeRepo}
-                role="menuitem"
-                title="远程仓库管理：添加/修改/删除 remote（git remote）"
-                onclick={() => {
-                  showMore = false;
-                  showRemotes = true;
-                }}>管理远程仓库</button
-              >
-              <button
-                class="more-item"
-                disabled={!activeRepo}
-                role="menuitem"
-                title="清理未跟踪文件：预览并删除工作区里未跟踪的文件（git clean，不含被忽略的文件）"
-                onclick={() => {
-                  showMore = false;
-                  showClean = true;
-                }}>清理未跟踪文件</button
-              >
-            </div>
-          {/if}
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="标签管理：列出/删除/推送 tag，或在 HEAD 创建 tag（git tag）"
+                  onclick={() => {
+                    showMore = false;
+                    showTags = true;
+                  }}>Tags</button
+                >
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="远程仓库管理：添加/修改/删除 remote（git remote）"
+                  onclick={() => {
+                    showMore = false;
+                    showRemotes = true;
+                  }}>管理远程仓库</button
+                >
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="清理未跟踪文件：预览并删除工作区里未跟踪的文件（git clean，不含被忽略的文件）"
+                  onclick={() => {
+                    showMore = false;
+                    showClean = true;
+                  }}>清理未跟踪文件</button
+                >
+              </div>
+            {/if}
+          </div>
         </div>
-      </div>
-    {/if}
-    <button
-      class="btn-settings"
-      onclick={() => (showSettings = true)}
-      title="设置:更新策略等全局配置"
-      aria-label="设置">⚙</button
-    >
-  </header>
+      {/if}
+      <button
+        class="btn-settings"
+        onclick={() => (showSettings = true)}
+        title="设置:更新策略等全局配置"
+        aria-label="设置">⚙</button
+      >
+    </header>
 
-  <!-- ── 标签栏 ── -->
-  <nav class="tab-bar">
-    <button
-      class="tab-btn"
-      class:tab-active={tab === "changes"}
-      onclick={() => (tab = "changes")}
-      title="Changes:查看各仓库工作区改动,暂存/丢弃文件并统一提交"
-    >
-      Changes
-    </button>
-    <button
-      class="tab-btn"
-      class:tab-active={tab === "history"}
-      onclick={() => (tab = "history")}
-      title="History:浏览提交历史与分支图,查看每个提交的文件改动"
-    >
-      History
-    </button>
-    {#if workspace}
-      <label class="root-picker">
-        当前仓库
-        <select
-          value={path}
-          onchange={(e) => selectRoot(e.currentTarget.value)}
-          disabled={operating ||
-            amendMode ||
-            loading ||
-            !initializedRepos.length}
-          title={path}
-        >
-          {#if !activeRepo}<option value={path} disabled>仓库不可用</option
-            >{/if}
-          {#each initializedRepos as repo (repo.path)}
-            <option value={repo.path}>{repo.label}</option>
-          {/each}
-        </select>
-      </label>
-    {/if}
-  </nav>
+    <!-- ── 标签栏 ── -->
+    <nav class="tab-bar">
+      <button
+        class="tab-btn"
+        class:tab-active={tab === "changes"}
+        onclick={() => (tab = "changes")}
+        title="Changes:查看各仓库工作区改动,暂存/丢弃文件并统一提交"
+      >
+        Changes
+      </button>
+      <button
+        class="tab-btn"
+        class:tab-active={tab === "history"}
+        onclick={() => (tab = "history")}
+        title="History:浏览提交历史与分支图,查看每个提交的文件改动"
+      >
+        History
+      </button>
+      {#if workspace}
+        <label class="root-picker">
+          当前仓库
+          <select
+            value={path}
+            onchange={(e) => selectRoot(e.currentTarget.value)}
+            disabled={operating ||
+              amendMode ||
+              loading ||
+              !initializedRepos.length}
+            title={path}
+          >
+            {#if !activeRepo}<option value={path} disabled>仓库不可用</option
+              >{/if}
+            {#each initializedRepos as repo (repo.path)}
+              <option value={repo.path}>{repo.label}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+    </nav>
+  </div>
 
   {#if workspaceWarnings.length}
     <pre class="error">{workspaceWarnings.join("\n")}</pre>
@@ -1822,7 +2013,11 @@
       {/each}
       <div class="split">
         <!-- ── 左侧:主仓库 + 各子仓库,每个都能独立暂存/提交 ── -->
-        <aside class="file-list" class:workspace>
+        <aside
+          class="file-list"
+          class:workspace
+          style={fileListWidth !== null ? `width:${fileListWidth}px` : ""}
+        >
           <div class="repo-scroll">
             <!-- 未暂存区:各仓库分组(含仓库操作按钮) + 未暂存目录树 -->
             <section class="zone">
@@ -2296,6 +2491,28 @@
           </div>
         </aside>
 
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="split-handle"
+          data-split="changes"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整文件列表宽度"
+          tabindex="0"
+          onpointerdown={startChangesResize}
+          ondblclick={resetChangesWidth}
+          onkeydown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              nudgeChangesWidth(-16);
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              nudgeChangesWidth(16);
+            }
+          }}
+        ></div>
+
         <!-- ── 右侧:diff 视图 ── -->
         <section class="diff-view">
           {#if diffLoading}
@@ -2325,11 +2542,18 @@
                 blameRepoPath = selectedRepoPath ?? path;
                 showBlame = true;
               }}
+              onClose={clearFileSelection}
             />
           {:else if selectedFilePath}
-            <p class="muted placeholder">该文件无差异内容</p>
-          {:else}
-            <p class="muted placeholder">← 选择左侧文件查看 diff</p>
+            <div class="muted placeholder diff-empty-card">
+              <span>该文件无差异内容</span>
+              <button
+                class="diff-empty-close"
+                onclick={clearFileSelection}
+                title="关闭右侧预览"
+                aria-label="关闭右侧预览">✕</button
+              >
+            </div>
           {/if}
         </section>
       </div>
@@ -2407,13 +2631,14 @@
   {/if}
 
   <!-- ── Toast 通知(静默更新结果) ──
-       key:替换 toast 对象时强制重挂载,重起自动关闭计时(撤销按钮的 8s 窗口依赖它) -->
+       key:按 toast.id 强制重挂载;进度提示复用同 id 仅更新文案,避免重放进场动画 -->
   {#if toast}
-    {#key toast}
+    {#key toast.id}
       <Toast
         message={toast.message}
         kind={toast.kind}
         duration={toast.duration}
+        closable={toast.closable}
         action={toast.action}
         onClose={closeToast}
       />
@@ -2644,7 +2869,14 @@
   main {
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  /* 顶栏 + 标签栏容器：默认不参与布局，仅透明赛博主题融合为指挥桥。 */
+  .command-deck {
+    display: contents;
   }
 
   /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
@@ -2795,7 +3027,7 @@
   }
   .current-path:hover:not(:disabled) {
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 8px rgba(88, 166, 255, 0.15);
+    box-shadow: 0 0 8px rgba(var(--cyan-rgb), 0.15);
     background: var(--bg-elevated) !important;
   }
   .current-path-empty {
@@ -2815,7 +3047,7 @@
   }
   .current-path-empty:hover:not(:disabled) {
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 8px rgba(88, 166, 255, 0.15);
+    box-shadow: 0 0 8px rgba(var(--cyan-rgb), 0.15);
   }
   .path-bar button {
     background: var(--bg-elevated);
@@ -2846,7 +3078,7 @@
   .btn-refresh:hover:not(:disabled) {
     border-color: var(--accent-neon) !important;
     color: var(--accent-neon) !important;
-    box-shadow: 0 0 8px rgba(86, 211, 100, 0.12);
+    box-shadow: 0 0 8px rgba(var(--neon-rgb), 0.12);
   }
 
   /* ═══ TAB BAR ═══ */
@@ -2878,7 +3110,7 @@
   .tab-active {
     color: var(--accent-neon);
     border-bottom-color: var(--accent-neon);
-    text-shadow: 0 0 6px rgba(86, 211, 100, 0.25);
+    text-shadow: 0 0 6px rgba(var(--neon-rgb), 0.25);
   }
 
   /* ═══ PROJECT PICKER ═══ */
@@ -3006,12 +3238,12 @@
     color: var(--accent-gold);
   }
   .cmp-count {
-    background: rgba(188, 140, 255, 0.15);
+    background: rgba(var(--purple-rgb), 0.15);
     color: var(--accent-purple);
     font-size: 11px;
     border-radius: 16px;
     padding: 1px 8px;
-    border: 1px solid rgba(188, 140, 255, 0.2);
+    border: 1px solid rgba(var(--purple-rgb), 0.2);
   }
   .cmp-none {
     color: var(--text-muted);
@@ -3058,14 +3290,14 @@
     padding: 1px 8px;
   }
   .ahead {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     color: var(--accent-neon);
-    border: 1px solid rgba(86, 211, 100, 0.2);
+    border: 1px solid rgba(var(--neon-rgb), 0.2);
   }
   .behind {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
     color: var(--accent-cyan);
-    border: 1px solid rgba(88, 166, 255, 0.2);
+    border: 1px solid rgba(var(--cyan-rgb), 0.2);
   }
 
   /* ═══ REMOTE ACTIONS ═══ */
@@ -3166,13 +3398,13 @@
   .btn-settings:hover {
     color: var(--accent-neon);
     background: var(--bg-hover);
-    text-shadow: 0 0 6px rgba(86, 211, 100, 0.25);
+    text-shadow: 0 0 6px rgba(var(--neon-rgb), 0.25);
   }
 
   /* ═══ ERROR & OP MESSAGE ═══ */
   .error {
-    background: rgba(247, 120, 139, 0.1);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.1);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 14px;
     color: var(--color-error);
     white-space: pre-wrap;
@@ -3211,6 +3443,7 @@
   .repo-scroll {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 0 0 10px;
     contain: layout paint;
   }
@@ -3261,8 +3494,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    background: #3a2522;
-    border: 1px solid rgba(247, 120, 139, 0.35);
+    background: var(--danger-bg-soft);
+    border: 1px solid rgba(var(--error-rgb), 0.35);
     border-radius: 6px;
     padding: 8px 14px;
     margin: 0 0 10px;
@@ -3290,14 +3523,14 @@
     color: #fff;
   }
   .cb-resolve:hover {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
   .cb-abort {
-    background: rgba(247, 120, 139, 0.2);
+    background: rgba(var(--error-rgb), 0.2);
     color: var(--color-error);
   }
   .cb-abort:hover {
-    background: rgba(247, 120, 139, 0.3);
+    background: rgba(var(--error-rgb), 0.3);
   }
   .muted {
     color: var(--text-muted);
@@ -3357,7 +3590,7 @@
   }
   .zone-unstaged .zone-badge {
     color: var(--accent-gold);
-    border-color: rgba(227, 179, 65, 0.25);
+    border-color: rgba(var(--gold-rgb), 0.25);
   }
 
   .zone-staged {
@@ -3369,7 +3602,7 @@
   }
   .zone-staged .zone-badge {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
 
   .zone-conflict {
@@ -3381,7 +3614,7 @@
   }
   .zone-conflict .zone-badge {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
 
   /* ═══ REPO GROUPS ═══ */
@@ -3535,7 +3768,7 @@
   }
   .cl-edit-ok {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
   }
   .cl-group {
     border-top: 1px solid var(--border-dim);
@@ -3554,7 +3787,7 @@
   .cl-active-tag {
     font-size: 9px;
     color: var(--accent-cyan);
-    border: 1px solid rgba(88, 166, 255, 0.3);
+    border: 1px solid rgba(var(--cyan-rgb), 0.3);
     border-radius: 3px;
     padding: 0 4px;
   }
@@ -3567,8 +3800,8 @@
   }
   .cl-commit-btn {
     margin-left: auto;
-    background: rgba(86, 211, 100, 0.1);
-    border: 1px solid rgba(86, 211, 100, 0.3);
+    background: rgba(var(--neon-rgb), 0.1);
+    border: 1px solid rgba(var(--neon-rgb), 0.3);
     border-radius: 4px;
     color: var(--accent-neon);
     cursor: pointer;
@@ -3649,44 +3882,44 @@
   }
   /* Action-specific accents */
   .sub-btn-update {
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
     color: var(--accent-neon);
   }
   .sub-btn-update:hover {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
   }
   .sub-btn-push {
-    border-color: rgba(88, 166, 255, 0.3);
+    border-color: rgba(var(--cyan-rgb), 0.3);
     color: var(--accent-cyan);
   }
   .sub-btn-push:hover {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
     border-color: var(--accent-cyan);
   }
   .sub-btn-sync {
-    border-color: rgba(188, 140, 255, 0.3);
+    border-color: rgba(var(--purple-rgb), 0.3);
     color: var(--accent-purple);
   }
   .sub-btn-sync:hover {
-    background: rgba(188, 140, 255, 0.12);
+    background: rgba(var(--purple-rgb), 0.12);
     border-color: var(--accent-purple);
   }
   .sub-btn-stage {
-    background: rgba(227, 179, 65, 0.14);
-    border-color: rgba(227, 179, 65, 0.45);
+    background: rgba(var(--gold-rgb), 0.14);
+    border-color: rgba(var(--gold-rgb), 0.45);
     color: var(--accent-gold);
   }
   .sub-btn-stage:hover {
-    background: rgba(227, 179, 65, 0.22);
+    background: rgba(var(--gold-rgb), 0.22);
     border-color: var(--accent-gold);
   }
   .sub-btn-unstage {
-    border-color: rgba(239, 68, 68, 0.3);
+    border-color: rgba(var(--danger-rgb), 0.3);
     color: var(--color-error);
   }
   .sub-btn-unstage:hover {
-    background: rgba(239, 68, 68, 0.12);
+    background: rgba(var(--danger-rgb), 0.12);
     border-color: var(--color-error);
   }
 
@@ -3739,7 +3972,7 @@
   .commit-area textarea:focus {
     outline: none;
     border-color: var(--accent-neon);
-    box-shadow: 0 0 0 2px rgba(86, 211, 100, 0.1);
+    box-shadow: 0 0 0 2px rgba(var(--neon-rgb), 0.1);
   }
   .commit-area textarea:disabled {
     opacity: 0.4;
@@ -3760,7 +3993,7 @@
     cursor: pointer;
   }
   .btn-commit {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
     border: 1px solid var(--accent-neon);
     border-radius: var(--radius-md);
     color: var(--accent-neon);
@@ -3783,19 +4016,41 @@
     color: var(--accent-neon);
     font-size: 12px;
     margin: 6px 0 0;
-    text-shadow: 0 0 4px rgba(86, 211, 100, 0.2);
+    text-shadow: 0 0 4px rgba(var(--neon-rgb), 0.2);
   }
 
   /* ═══ DIFF VIEW (RIGHT PANEL) ═══ */
   .diff-view {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 12px 16px;
     contain: layout paint;
   }
   .placeholder {
     margin-top: 40px;
     text-align: center;
+  }
+  .diff-empty-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .diff-empty-close {
+    padding: 2px 7px;
+    font-size: 12px;
+    line-height: 1;
+    background: transparent;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .diff-empty-close:hover {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: var(--danger-bg-soft);
   }
 
   .hint {

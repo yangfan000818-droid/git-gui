@@ -95,10 +95,28 @@ fn submodule_snapshot(repo: &Repo, path: &Path) -> Result<Option<RepoStatus>, Er
 
 /// 初始化并更新子仓库到父仓库记录的提交(git submodule update --init)。
 pub(crate) fn update_submodule(repo: &Repo, path: &Path) -> Result<(), Error> {
+    update_submodule_cancellable(repo, path, &crate::CancelToken::default())
+}
+
+/// 同 [`update_submodule`],但支持经 `cancel` 中止正在进行的 clone/fetch。
+pub(crate) fn update_submodule_cancellable(
+    repo: &Repo,
+    path: &Path,
+    cancel: &crate::CancelToken,
+) -> Result<(), Error> {
     let p = path
         .to_str()
         .ok_or_else(|| Error::Parse("子仓库路径含非 UTF-8 字符".into()))?;
-    repo.git(&["submodule", "update", "--init", "--", p])?;
+    let args = ["submodule", "update", "--init", "--", p];
+    let mut ignore = |_p: crate::Progress| {};
+    let out = crate::git::run_streaming(repo.workdir(), &args, &mut ignore, cancel)?;
+    if !out.success {
+        return Err(Error::Git {
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            code: out.code,
+            stderr: out.stderr,
+        });
+    }
     Ok(())
 }
 

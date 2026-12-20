@@ -35,8 +35,13 @@ futures-util = "0.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView",
+    "std", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView", "NSWindow",
     "NSUserInterfaceItemIdentification", "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSEnumerator"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CALayer", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGPath",
+] }

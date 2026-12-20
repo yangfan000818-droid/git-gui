@@ -351,8 +351,8 @@
     color: var(--text-primary);
   }
   .fv-error {
-    background: #3a1d1d;
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 16px;
     color: var(--color-error);
     font-size: 12px;
@@ -401,13 +401,13 @@
     background: var(--accent-cyan);
   }
   .fv-row.added {
-    background: rgba(86, 211, 100, 0.06);
+    background: rgba(var(--neon-rgb), 0.06);
   }
   .fv-row.modified {
-    background: rgba(88, 166, 255, 0.06);
+    background: rgba(var(--cyan-rgb), 0.06);
   }
   .fv-row.clickable:hover {
-    background: rgba(88, 166, 255, 0.14);
+    background: rgba(var(--cyan-rgb), 0.14);
   }
   .fv-num {
     flex-shrink: 0;
@@ -432,14 +432,14 @@
     color: var(--text-muted);
     font-size: 11px;
     cursor: pointer;
-    border-top: 1px dashed rgba(247, 120, 139, 0.4);
+    border-top: 1px dashed rgba(var(--error-rgb), 0.4);
   }
   .fv-del-strip:hover {
     color: var(--color-error);
   }
   .fv-old {
-    background: rgba(247, 120, 139, 0.08);
-    border-left: 3px solid rgba(247, 120, 139, 0.5);
+    background: rgba(var(--error-rgb), 0.08);
+    border-left: 3px solid rgba(var(--error-rgb), 0.5);
     margin-left: 51px;
     padding: 2px 0;
   }

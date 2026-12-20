@@ -224,7 +224,7 @@
     background: var(--bg-elevated);
   }
   .commit-row.selected {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
   }
   .commit-sha {
     font-family:
