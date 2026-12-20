@@ -682,7 +682,7 @@ pub(crate) fn auto_resolve_rerere(repo: &Repo) -> Result<(), Error> {
                 .path
                 .to_str()
                 .ok_or_else(|| Error::Parse("路径含非法字符".into()))?;
-            repo.git(&["add", "--", p])?;
+            repo.git(&["--literal-pathspecs", "add", "--", p])?;
         }
     }
     Ok(())

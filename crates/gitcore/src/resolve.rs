@@ -3,7 +3,7 @@
 //! 三版本来自 git 的 zdiff3 冲突标记(整合时强制开启),
 //! 因此无需自己实现 diff3,直接解析标记即可。
 
-use crate::{Error, Repo};
+use crate::{conflict::file_stages, Error, Repo};
 use std::path::Path;
 
 /// 文件的一个片段:无冲突文本,或一个冲突块。
@@ -267,7 +267,7 @@ pub(crate) fn write_resolution(repo: &Repo, path: &Path, text: &str) -> Result<(
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&abs, text)?;
-        repo.git(&["add", "--", &path_str(path)?])?;
+        repo.git(&["--literal-pathspecs", "add", "--", &path_str(path)?])?;
         Ok(())
     })
 }
@@ -291,7 +291,7 @@ pub(crate) fn resolve_keep(repo: &Repo, path: &Path) -> Result<(), Error> {
                 path.display()
             )));
         }
-        repo.git(&["add", "--", &path_str(path)?])?;
+        repo.git(&["--literal-pathspecs", "add", "--", &path_str(path)?])?;
         Ok(())
     })
 }
@@ -300,7 +300,7 @@ pub(crate) fn resolve_keep(repo: &Repo, path: &Path) -> Result<(), Error> {
 pub(crate) fn resolve_remove(repo: &Repo, path: &Path) -> Result<(), Error> {
     repo.with_write_lock(|| {
         let p = path_str(path)?;
-        let out = repo.git_checked(&["rm", "-f", "--", &p])?;
+        let out = repo.git_checked(&["--literal-pathspecs", "rm", "-f", "--", &p])?;
         if !out.success {
             // 双方删除(DD)或工作区/索引已无匹配条目时,回退 update-index --force-remove 清掉冲突 stage。
             repo.git(&["update-index", "--force-remove", "--", &p])?;
@@ -319,12 +319,21 @@ pub(crate) fn resolve_remove(repo: &Repo, path: &Path) -> Result<(), Error> {
 pub(crate) fn resolve_take_side(repo: &Repo, path: &Path, side: Side) -> Result<(), Error> {
     repo.with_write_lock(|| {
         let p = path_str(path)?;
-        let flag = match side {
-            Side::Ours => "--ours",
-            Side::Theirs => "--theirs",
+        let [_, ours, theirs] = file_stages(repo, &p, "-u")?;
+        let (flag, stage) = match side {
+            Side::Ours => ("--ours", ours),
+            Side::Theirs => ("--theirs", theirs),
         };
-        repo.git(&["checkout", flag, "--", &p])?;
-        repo.git(&["add", "--", &p])?;
+        let stage = stage.ok_or_else(|| {
+            Error::Precondition(format!("「{p}」已无所选冲突版本，请刷新冲突列表"))
+        })?;
+        if stage.mode == "160000" {
+            // git add 会记录子仓当前 HEAD,未初始化时还会失败。直接写入所选 gitlink。
+            repo.git(&["update-index", "--cacheinfo", "160000", &stage.oid, &p])?;
+        } else {
+            repo.git(&["--literal-pathspecs", "checkout", flag, "--", &p])?;
+            repo.git(&["--literal-pathspecs", "add", "--", &p])?;
+        }
         Ok(())
     })
 }
@@ -337,8 +346,27 @@ pub(crate) fn resolve_take_side(repo: &Repo, path: &Path, side: Side) -> Result<
 pub(crate) fn unresolve(repo: &Repo, path: &Path) -> Result<(), Error> {
     repo.with_write_lock(|| {
         let p = path_str(path)?;
+        let stages = file_stages(repo, &p, "--resolve-undo")?;
+        // 没有撤销记录时 checkout -m 仍可成功,却只会用暂存内容覆盖工作区。
+        if stages.iter().all(Option::is_none) {
+            return Err(Error::Precondition(format!(
+                "「{p}」已无冲突撤销记录，请刷新冲突列表"
+            )));
+        }
+        // 指针和符号链接不能按文本重放,只恢复原冲突的索引条目。
+        if stages
+            .iter()
+            .flatten()
+            .any(|s| matches!(s.mode.as_str(), "160000" | "120000"))
+        {
+            repo.git(&["update-index", "--unresolve", &p])?;
+            return Ok(());
+        }
         // 固定 C locale:下面按 stderr 原文识别"缺版本",本地化的 git 会输出译文。
-        let out = repo.git_checked_env(&["checkout", "-m", "--", &p], &[("LC_ALL", "C")])?;
+        let out = repo.git_checked_env(
+            &["--literal-pathspecs", "checkout", "-m", "--", &p],
+            &[("LC_ALL", "C")],
+        )?;
         if out.success {
             return Ok(());
         }

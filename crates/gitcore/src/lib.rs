@@ -176,31 +176,23 @@ impl Repo {
 
     /// 整文件对齐三路 diff(供 WebStorm 式三栏合并编辑器渲染)。
     pub fn merge_file_regions(&self, path: &Path) -> Result<Vec<MergeRegion>, Error> {
-        if let Some(cf) = conflict::classify_conflicts(self)?
-            .into_iter()
-            .find(|c| c.path == path)
-        {
-            match cf.kind {
-                ConflictKind::Submodule => {
+        let stages = conflict::file_stages(self, &path.to_string_lossy(), "-u")?;
+        for stage in stages.iter().flatten() {
+            match stage.mode.as_str() {
+                "160000" => {
                     return Err(Error::Precondition(
                         "子模块指针冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
                     ));
                 }
-                ConflictKind::Symlink => {
+                "120000" => {
                     return Err(Error::Precondition(
                         "符号链接冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
-                    ));
-                }
-                ConflictKind::Binary => {
-                    return Err(Error::Precondition(
-                        "二进制或非 UTF-8 文件无法按文本合并，请使用「接受您的/他们的」整文件取舍"
-                            .into(),
                     ));
                 }
                 _ => {}
             }
         }
-        let v = conflict::three_versions(self, path)?;
+        let v = conflict::versions_from_stages(self, &stages)?;
         Ok(diff3::merge_regions(
             v.ours.as_deref().unwrap_or(""),
             v.base.as_deref().unwrap_or(""),

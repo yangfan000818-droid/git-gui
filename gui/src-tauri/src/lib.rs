@@ -1195,13 +1195,8 @@ async fn open_conflict_window(
         return Ok(());
     }
     *state.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
-    // dev:Vite 提供 /conflict 路由;prod:静态资源协议无 SPA 回退,加载预渲染的 conflict.html。
-    let route = if cfg!(debug_assertions) {
-        "conflict"
-    } else {
-        "conflict.html"
-    };
-    WebviewWindowBuilder::new(&app, "conflict", WebviewUrl::App(route.into()))
+    // Tauri 自动查找 conflict.html,地址保留 /conflict 供 SvelteKit 路由匹配。
+    WebviewWindowBuilder::new(&app, "conflict", WebviewUrl::App("conflict".into()))
         .title("解决冲突")
         .transparent(true)
         .inner_size(1280.0, 820.0)

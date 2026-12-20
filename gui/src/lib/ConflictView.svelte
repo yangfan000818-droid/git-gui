@@ -6,7 +6,7 @@
   //  底部继续/放弃整合。
   import { invoke } from "@tauri-apps/api/core";
   import { ask } from "@tauri-apps/plugin-dialog";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import MergeEditor from "$lib/MergeEditor.svelte";
   import {
     canUndoKind,
@@ -26,6 +26,7 @@
     onReload,
     onDirtyChange,
     onResolvedPathsChange,
+    opBusy = $bindable(false),
   }: {
     path: string;
     conflictFiles: ConflictFile[];
@@ -40,6 +41,8 @@
     onDirtyChange?: (dirty: boolean) => void;
     // 上报本窗口已解决的文件路径集合,供宿主 probeStale 避免误报。
     onResolvedPathsChange?: (paths: Set<string>) => void;
+    // 清单操作、编辑器写入和确认共用,宿主切换上下文前也要检查。
+    opBusy?: boolean;
   } = $props();
 
   interface FileState {
@@ -58,7 +61,6 @@
   let loading = $state(true);
   let globalError = $state("");
   // 仓库级操作互斥:避免跨文件并发 resolve / undoOne 确认挂起期间继续整合踩 index.lock。
-  let opBusy = $state(false);
   let finishing = $state(false);
   let anyBusy = $derived(
     finishing || opBusy || fileStates.some((fs) => fs.resolving),
@@ -188,6 +190,16 @@
     if (next >= 0) activeFile = next;
   }
 
+  // 操作完成后原位置可能已经换成另一个文件或动作,防止双击的第二下误操作。
+  let actionsPaused = $state(false);
+  let resumeActions: ReturnType<typeof setTimeout>;
+  function pauseActions() {
+    actionsPaused = true;
+    clearTimeout(resumeActions);
+    resumeActions = setTimeout(() => (actionsPaused = false), 250);
+  }
+  onDestroy(() => clearTimeout(resumeActions));
+
   // 整文件取一侧:按冲突类型映射到对应后端命令。成功返回 true。
   // resolving 守卫防止单文件连点竞态;外层调用者通过 opBusy 保证仓库级串行。
   async function acceptSide(
@@ -218,7 +230,10 @@
     try {
       globalError = "";
       await acceptSide(i, side);
-      if (fileStates[i]?.written) advanceToNextPending();
+      if (fileStates[i]?.written) {
+        advanceToNextPending();
+        pauseActions();
+      }
     } finally {
       opBusy = false;
     }
@@ -243,6 +258,7 @@
         fs.written = false;
         fs.error = "";
         activeFile = i;
+        pauseActions();
       } catch (e) {
         fs.error = String(e);
       } finally {
@@ -280,6 +296,7 @@
         }
       }
       selectedIdx = [];
+      pauseActions();
       // 逐行的 error 只有选中那行会渲染,批量失败必须汇总出来,否则静默失败。
       if (failed.length > 0) {
         globalError = `${failed.length} / ${idxs.length} 个文件解决失败:\n${failed.join("\n")}`;
@@ -291,7 +308,7 @@
 
   function openMerge(i: number) {
     const fs = fileStates[i];
-    if (!fs || !isContentKind(fs.kind)) return;
+    if (anyBusy || !fs || !isContentKind(fs.kind)) return;
     activeFile = i;
     view = "editor";
   }
@@ -310,6 +327,8 @@
   }
   // ⌘/Ctrl+点击 多选;普通点击 清多选并激活当前行。
   function rowClick(i: number, e: MouseEvent) {
+    if (anyBusy) return;
+    actionsPaused = false;
     if (e.metaKey || e.ctrlKey) {
       toggleSel(i);
     } else {
@@ -327,8 +346,8 @@
       fs.written = true;
       fs.error = "";
     }
-    editorDirty = false;
-    view = "list";
+    if (view !== "editor" || currentFile?.path !== writtenPath) return;
+    backToList();
     advanceToNextPending();
   }
 
@@ -346,14 +365,18 @@
 
   // 编辑页返回列表:若有未写入的取舍,确认后再返回(防丢决策状态)。
   async function tryBack() {
-    if (editorDirty) {
+    if (anyBusy) return;
+    if (!editorDirty) return backToList();
+    opBusy = true;
+    try {
       const ok = await ask(
         "当前文件的选择尚未写入,确定返回列表?未写入的取舍将丢弃。",
         { title: "未保存", kind: "warning" },
       );
-      if (!ok) return;
+      if (ok) backToList();
+    } finally {
+      opBusy = false;
     }
-    backToList();
   }
 
   // ── 继续 / 放弃:仓库级互斥守卫,双击或撤销期间不会并发跑 commit / rebase --continue ──
@@ -432,8 +455,11 @@
   {:else if view === "editor" && currentFile}
     <!-- 编辑页:三栏合并 -->
     <div class="ed-bar">
-      <button class="btn-nav" onclick={tryBack} aria-label="返回文件列表"
-        >← 返回列表</button
+      <button
+        class="btn-nav"
+        disabled={anyBusy}
+        onclick={tryBack}
+        aria-label="返回文件列表">← 返回列表</button
       >
       <span class="ed-path">{currentFile.path}</span>
       {#if pendingCount > 0}
@@ -448,7 +474,8 @@
         <MergeEditor
           {path}
           file={currentFile.path}
-          onWritten={() => onEditorWritten(currentFile.path)}
+          bind:busy={opBusy}
+          onWritten={onEditorWritten}
           onDirtyChange={(d) => (editorDirty = d)}
         />
       {/key}
@@ -510,6 +537,7 @@
               class:sel={i === activeFile}
               class:row-sel={isSelected(i)}
               class:done={fs.written}
+              disabled={anyBusy}
               onclick={(e) => rowClick(i, e)}
               ondblclick={() => openMerge(i)}
             >
@@ -541,7 +569,7 @@
         </div>
       </div>
 
-      <aside class="cf-actions">
+      <aside class="cf-actions" inert={actionsPaused}>
         {#if selectedIdx.length > 0}
           <p class="cf-act-note">已选 {selectedIdx.length} 个文件</p>
           <button

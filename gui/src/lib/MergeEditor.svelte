@@ -20,12 +20,14 @@
   let {
     path,
     file,
+    busy = $bindable(false),
     onWritten,
     onDirtyChange,
   }: {
     path: string;
     file: string;
-    onWritten: () => void;
+    busy?: boolean;
+    onWritten: (writtenPath: string) => void;
     onDirtyChange?: (dirty: boolean) => void;
   } = $props();
 
@@ -140,11 +142,30 @@
   });
 
   // ── 决策操作 ──
-  function setDecision(i: number, d: Decision) {
+  async function confirmDiscard(message: string, title: string) {
+    if (busy) return false;
+    busy = true;
+    try {
+      return await ask(message, { title, kind: "warning" });
+    } finally {
+      busy = false;
+    }
+  }
+  async function setDecision(i: number, d: Decision) {
+    if (busy) return false;
+    if (decisions[i] === "edited") {
+      const ok = await confirmDiscard(
+        "重新选边会覆盖这一块手工编辑的内容。确定?",
+        "覆盖手工编辑",
+      );
+      if (!ok) return false;
+    }
     decisions[i] = d;
     markDirty();
+    return true;
   }
   function startEdit(i: number) {
+    if (decisions[i] === "edited") return;
     const r = regions[i];
     edited[i] = nlTerm(r.ours.join("")) + nlTerm(r.theirs.join(""));
     decisions[i] = "edited";
@@ -167,10 +188,10 @@
   async function resetDecision(i: number) {
     if (regions[i].kind !== "Conflict") return;
     if (decisions[i] === "edited" && edited[i].trim() !== "") {
-      const ok = await ask("重置会丢弃这一块手工编辑的内容。确定?", {
-        title: "重置本块",
-        kind: "warning",
-      });
+      const ok = await confirmDiscard(
+        "重置会丢弃这一块手工编辑的内容。确定?",
+        "重置本块",
+      );
       if (!ok) return;
     }
     decisions[i] = "undecided";
@@ -192,9 +213,9 @@
       (r, i) => r.kind === "Conflict" && decisions[i] === "edited",
     ).length;
     if (edits > 0) {
-      const ok = await ask(
+      const ok = await confirmDiscard(
         `有 ${edits} 个块是手工编辑过的,「全部取${side === "left" ? "左" : "右"}」会覆盖掉它们。确定?`,
-        { title: "覆盖手工编辑", kind: "warning" },
+        "覆盖手工编辑",
       );
       if (!ok) return;
     }
@@ -241,11 +262,10 @@
     const list = undecidedList();
     return list.length ? list[0] : -1;
   }
-  function decideFocused(d: Decision) {
+  async function decideFocused(d: Decision) {
     const i = currentConflictIdx();
     if (i < 0) return;
-    setDecision(i, d);
-    gotoConf(1); // 决定后跳到下一个未决冲突
+    if (await setDecision(i, d)) gotoConf(1);
   }
   function editFocused() {
     const i = currentConflictIdx();
@@ -258,7 +278,7 @@
 
   // 键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑(在文本框内输入或手动编辑模式时不触发)。
   function handleKey(e: KeyboardEvent) {
-    if (loading || writing || manualMode || e.ctrlKey || e.metaKey || e.altKey)
+    if (loading || busy || manualMode || e.ctrlKey || e.metaKey || e.altKey)
       return;
     const t = e.target as HTMLElement | null;
     if (
@@ -323,8 +343,11 @@
   // ── 写回 ──
   let writing = $state(false);
   async function write() {
-    if (writing || loading) return;
-    if (!manualMode && (loadError || regions.length === 0)) return;
+    if (busy || loading) return;
+    if (!manualMode && (loadError || regions.length === 0 || undecided > 0))
+      return;
+    const filePath = file;
+    busy = true;
     writing = true;
     error = "";
     try {
@@ -340,7 +363,6 @@
           );
         if (editedHasMarker) {
           error = "文本仍含冲突标记（<<<<<<< / >>>>>>>),请先清除再写入";
-          writing = false;
           return;
         }
         // 非手动编辑且标记来自原文内容(如文档示例/字面量),确认后允许写入。
@@ -348,18 +370,17 @@
           "结果文本中包含形如 <<<<<<< 或 >>>>>>> 的行（来自原始文件正文）。确定按此内容写入?",
           { title: "确认写入", kind: "warning" },
         );
-        if (!ok) {
-          writing = false;
-          return;
-        }
+        if (!ok) return;
       }
-      await invoke("resolve_conflict_file", { path, filePath: file, text });
+      await invoke("resolve_conflict_file", { path, filePath, text });
       dirty = false;
-      onWritten();
+      onWritten(filePath);
     } catch (e) {
       error = String(e);
+    } finally {
+      writing = false;
+      busy = false;
     }
-    writing = false;
   }
 
   // 未决冲突块回写成 zdiff3 标记(write 会拦住带标记的文本,逼你处理完再写)。
@@ -392,9 +413,9 @@
   }
   async function exitManual() {
     if (manualText !== manualBase) {
-      const ok = await ask(
+      const ok = await confirmDiscard(
         "返回三栏会丢弃手动编辑的内容(回到按取舍拼出的结果)。确定?",
-        { title: "放弃手动编辑", kind: "warning" },
+        "放弃手动编辑",
       );
       if (!ok) return;
     }
@@ -462,7 +483,7 @@
 
 <svelte:window onkeydown={handleKey} />
 
-<div class="merge-editor">
+<div class="merge-editor" inert={busy}>
   {#if error}
     <pre class="me-error">{error}</pre>
   {/if}

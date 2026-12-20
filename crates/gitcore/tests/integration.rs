@@ -2682,6 +2682,39 @@ fn conflicted_files_keeps_non_ascii_paths() {
 }
 
 #[test]
+fn conflict_actions_only_affect_the_literal_path() {
+    let dir = init_repo("literal-path");
+    let target = Path::new("[id].ts");
+    let sibling = Path::new("i.ts");
+    let commit_both = |contents: &str| {
+        for name in [target, sibling] {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+        commit_all(&dir, contents);
+    };
+    commit_both("base");
+    git(&dir, &["checkout", "-qb", "feature"]);
+    commit_both("theirs");
+    git(&dir, &["checkout", "-q", "main"]);
+    commit_both("ours");
+    assert!(!git_try(&dir, &["merge", "feature"]));
+    let repo = Repo::open(&dir).unwrap();
+    let untouched = std::fs::read(dir.join(sibling)).unwrap();
+    repo.resolve_take_side(target, Side::Theirs).unwrap();
+    assert_eq!(std::fs::read(dir.join(sibling)).unwrap(), untouched);
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![sibling]);
+    repo.unresolve_file(target).unwrap();
+    repo.resolve_file(target, "manual").unwrap();
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![sibling]);
+    repo.resolve_take_side(sibling, Side::Ours).unwrap();
+    repo.unresolve_file(target).unwrap();
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![target]);
+    repo.resolve_remove(target).unwrap();
+    assert_eq!(std::fs::read(dir.join(sibling)).unwrap(), b"ours");
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn classify_conflicts_detects_all_kinds() {
     let a = setup_conflict_kinds("ck");
     let repo = Repo::open(&a).unwrap();
@@ -2763,6 +2796,22 @@ fn resolve_take_side_picks_binary_version() {
         .contains(&PathBuf::from("bin.dat")));
 
     cleanup(&[&a]);
+}
+
+#[test]
+fn unresolve_without_undo_record_preserves_edits() {
+    let dir = setup_conflict_kinds("missing-undo");
+    let repo = Repo::open(&dir).unwrap();
+    let file = Path::new("both.txt");
+    repo.resolve_take_side(file, Side::Ours).unwrap();
+    git(&dir, &["update-index", "--clear-resolve-undo"]);
+    write(&dir, "both.txt", "edited after resolution");
+    assert!(repo.unresolve_file(file).is_err());
+    assert_eq!(
+        std::fs::read(dir.join(file)).unwrap(),
+        b"edited after resolution"
+    );
+    cleanup(&[&dir]);
 }
 
 // 撤销已解决:内容冲突 / add-add / 二进制都能重新回到冲突态,
@@ -3527,16 +3576,22 @@ fn submodule_pointer_conflict_classified_and_resolvable_via_take_side() {
         "子模块指针冲突应返回 Conflicted 而非 EISDIR,实际 {outcome:?}"
     );
     let cs = repo.conflict_state().unwrap();
-    let sub_cf = cs
-        .files
-        .iter()
-        .find(|f| f.path == PathBuf::from("sub"))
-        .unwrap();
+    let sub = Path::new("sub");
+    let sub_cf = cs.files.iter().find(|f| f.path == sub).unwrap();
     assert_eq!(sub_cf.kind, ConflictKind::Submodule);
-    assert!(repo.merge_file_regions(Path::new("sub")).is_err());
+    assert!(repo.merge_file_regions(sub).is_err());
 
-    repo.resolve_take_side(Path::new("sub"), Side::Ours)
-        .unwrap();
+    let ours = git_out(&main, &["rev-parse", ":2:sub"]);
+    let theirs = git_out(&main, &["rev-parse", ":3:sub"]);
+    assert_ne!(ours, theirs);
+    repo.resolve_take_side(sub, Side::Theirs).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":sub"]), theirs);
+    assert_eq!(git_out(&main.join(sub), &["rev-parse", "HEAD"]), ours);
+    repo.unresolve_file(sub).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":2:sub"]), ours);
+    assert_eq!(git_out(&main, &["rev-parse", ":3:sub"]), theirs);
+    repo.resolve_take_side(sub, Side::Ours).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":sub"]), ours);
     assert!(matches!(
         repo.continue_update(None, false).unwrap(),
         UpdateOutcome::Resolved
@@ -3585,6 +3640,14 @@ fn symlink_conflict_broken_and_valid_not_swallowed() {
 
         repo.resolve_take_side(Path::new("link"), Side::Theirs)
             .unwrap();
+        repo.unresolve_file(Path::new("link")).unwrap();
+        let link = std::fs::read_link(a.join("link")).unwrap();
+        assert_eq!(
+            link,
+            Path::new(if create_target { "t2.txt" } else { "missing2" })
+        );
+        repo.resolve_take_side(Path::new("link"), Side::Ours)
+            .unwrap();
         assert!(matches!(
             repo.continue_update(None, false).unwrap(),
             UpdateOutcome::Resolved
@@ -3619,7 +3682,7 @@ fn rename_rename_and_df_conflicts_classified_and_resolvable() {
     let kind_of = |p: &str| {
         cs.files
             .iter()
-            .find(|f| f.path == PathBuf::from(p))
+            .find(|f| f.path == Path::new(p))
             .map(|f| f.kind)
     };
     assert_eq!(kind_of("a.txt"), Some(ConflictKind::AddedByUs));

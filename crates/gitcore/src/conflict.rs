@@ -47,6 +47,44 @@ pub struct ThreeVersions {
     pub theirs: Option<String>,
 }
 
+pub(crate) struct Stage {
+    pub mode: String,
+    pub oid: String,
+}
+
+// stage 1/2/3 分别对应 base / ours / theirs。撤销记录与未合并索引格式相同。
+type Stages = [Option<Stage>; 3];
+
+fn parse_stages(out: &str) -> BTreeMap<String, Stages> {
+    let mut stages: BTreeMap<String, Stages> = BTreeMap::new();
+    for entry in out.split('\0').filter(|e| !e.is_empty()) {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Ok(st @ 1..=3) = stage.parse::<usize>() {
+            stages.entry(path.to_owned()).or_default()[st - 1] = Some(Stage {
+                mode: mode.to_owned(),
+                oid: oid.to_owned(),
+            });
+        }
+    }
+    stages
+}
+
+pub(crate) fn file_stages(repo: &Repo, path: &str, flag: &str) -> Result<Stages, Error> {
+    let out = repo.git(&["--literal-pathspecs", "ls-files", flag, "-z", "--", path])?;
+    Ok(parse_stages(&out)
+        .into_iter()
+        .find(|(name, _)| Path::new(name) == Path::new(path))
+        .map(|(_, stages)| stages)
+        .unwrap_or_default())
+}
+
 /// 列出当前所有冲突文件。
 ///
 /// 必须走 `-z`:不加时 git 按 `core.quotePath`(默认 true)把非 ASCII 路径转义成
@@ -66,29 +104,41 @@ pub fn conflicted_files(repo: &Repo) -> Result<Vec<PathBuf>, Error> {
 /// 直接从暂存区的三个阶段取,而非解析文件里的 `<<<<<<<` 标记——
 /// 这是三栏合并 UI 的数据来源。
 pub fn three_versions(repo: &Repo, path: &Path) -> Result<ThreeVersions, Error> {
-    let p = path.to_string_lossy();
+    let stages = file_stages(repo, &path.to_string_lossy(), "-u")?;
+    versions_from_stages(repo, &stages)
+}
+
+pub(crate) fn versions_from_stages(repo: &Repo, stages: &Stages) -> Result<ThreeVersions, Error> {
+    let [base, ours, theirs] = stages;
     Ok(ThreeVersions {
-        base: show_stage(repo, 1, &p)?,
-        ours: show_stage(repo, 2, &p)?,
-        theirs: show_stage(repo, 3, &p)?,
+        base: base.as_ref().map(|s| read_text(repo, s)).transpose()?,
+        ours: ours.as_ref().map(|s| read_text(repo, s)).transpose()?,
+        theirs: theirs.as_ref().map(|s| read_text(repo, s)).transpose()?,
     })
 }
 
-fn show_stage_bytes(repo: &Repo, stage: u8, path: &str) -> Result<Option<Vec<u8>>, Error> {
-    let out = repo.git_checked_bytes(&["show", &format!(":{stage}:{path}")])?;
-    Ok(out.success.then_some(out.stdout))
+// 按一次 ls-files 的快照读原始 blob,避免并发选边时读到不同代的版本。
+fn read_blob(repo: &Repo, stage: &Stage) -> Result<Vec<u8>, Error> {
+    let args = ["cat-file", "blob", &stage.oid];
+    let out = repo.git_checked_bytes(&args)?;
+    if !out.success {
+        return Err(Error::Git {
+            args: args.iter().map(|s| s.to_string()).collect(),
+            code: out.code,
+            stderr: out.stderr,
+        });
+    }
+    Ok(out.stdout)
 }
 
-fn show_stage(repo: &Repo, stage: u8, path: &str) -> Result<Option<String>, Error> {
-    let Some(bytes) = show_stage_bytes(repo, stage, path)? else {
-        return Ok(None);
-    };
+fn read_text(repo: &Repo, stage: &Stage) -> Result<String, Error> {
+    let bytes = read_blob(repo, stage)?;
     if bytes.contains(&0) {
         return Err(Error::Precondition(
             "文件含二进制内容，请使用「接受您的/他们的」整文件取舍".into(),
         ));
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| {
+    String::from_utf8(bytes).map_err(|_| {
         Error::Precondition("文件含非 UTF-8 编码，请使用「接受您的/他们的」整文件取舍".into())
     })
 }
@@ -99,31 +149,10 @@ fn show_stage(repo: &Repo, stage: u8, path: &str) -> Result<Option<String>, Erro
 /// 二进制、子模块、符号链接、rename/rename 等没有 `<<<<<<<` 标记,只看标记会误判成"无冲突"。
 pub fn classify_conflicts(repo: &Repo) -> Result<Vec<ConflictFile>, Error> {
     let out = repo.git(&["ls-files", "-u", "-z"])?;
-    // path -> [stage1_mode, stage2_mode, stage3_mode] (1=base,2=ours,3=theirs)。
-    let mut stages: BTreeMap<String, [Option<String>; 3]> = BTreeMap::new();
-    for entry in out.split('\0').filter(|e| !e.is_empty()) {
-        // 每条形如 "<mode> <sha> <stage>\t<path>"。
-        let Some((meta, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let mut fields = meta.split_whitespace();
-        let Some(mode) = fields.next() else {
-            continue;
-        };
-        let _sha = fields.next();
-        let stage = fields.next().and_then(|s| s.parse::<usize>().ok());
-        if let Some(st) = stage.filter(|s| (1..=3).contains(s)) {
-            stages.entry(path.to_string()).or_default()[st - 1] = Some(mode.to_string());
-        }
-    }
-
     let mut files = Vec::new();
-    for (path, [base, ours, theirs]) in stages {
-        let has_mode = |m: &str| {
-            base.as_deref() == Some(m)
-                || ours.as_deref() == Some(m)
-                || theirs.as_deref() == Some(m)
-        };
+    for (path, stages) in parse_stages(&out) {
+        let [base, ours, theirs] = &stages;
+        let has_mode = |m: &str| stages.iter().flatten().any(|s| s.mode == m);
         let kind = match (base.is_some(), ours.is_some(), theirs.is_some()) {
             // 两边都在(both-modified 或 add/add):依次识别 gitlink / symlink / 二进制或非 UTF-8 / 文本。
             (has_base, true, true) => {
@@ -131,7 +160,7 @@ pub fn classify_conflicts(repo: &Repo) -> Result<Vec<ConflictFile>, Error> {
                     ConflictKind::Submodule
                 } else if has_mode("120000") {
                     ConflictKind::Symlink
-                } else if is_binary_or_non_utf8_conflict(repo, &path)? {
+                } else if is_binary_or_non_utf8_conflict(repo, &stages)? {
                     ConflictKind::Binary
                 } else if has_base {
                     ConflictKind::BothModified
@@ -156,12 +185,11 @@ pub fn classify_conflicts(repo: &Repo) -> Result<Vec<ConflictFile>, Error> {
 }
 
 /// 任一可用 stage blob 含 NUL 字节或不是合法 UTF-8 即判为 Binary(避免单侧文本误判或静默 lossy 替换)。
-fn is_binary_or_non_utf8_conflict(repo: &Repo, path: &str) -> Result<bool, Error> {
-    for stage in [2u8, 3, 1] {
-        if let Some(blob) = show_stage_bytes(repo, stage, path)? {
-            if blob.contains(&0) || std::str::from_utf8(&blob).is_err() {
-                return Ok(true);
-            }
+fn is_binary_or_non_utf8_conflict(repo: &Repo, stages: &Stages) -> Result<bool, Error> {
+    for stage in stages.iter().flatten() {
+        let blob = read_blob(repo, stage)?;
+        if blob.contains(&0) || std::str::from_utf8(&blob).is_err() {
+            return Ok(true);
         }
     }
     Ok(false)
