@@ -4038,6 +4038,8 @@ fn submodule_pointer_conflict_classified_and_resolvable_via_take_side() {
             "sub",
         ],
     );
+    git(&main.join("sub"), &["config", "user.email", "t@t"]);
+    git(&main.join("sub"), &["config", "user.name", "t"]);
     commit_all(&main, "add-sub");
 
     git(&main, &["checkout", "-qb", "feature"]);
