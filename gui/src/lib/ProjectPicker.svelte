@@ -68,7 +68,7 @@
   });
 </script>
 
-<div class="picker-container">
+<div class="picker-modal" inert={showClone}>
   <div class="header">
     <h2>选择项目</h2>
     <div class="header-actions">
@@ -144,23 +144,29 @@
       <p class="hint">选择 Git 仓库或包含多个仓库的目录</p>
     </div>
   {/if}
-
-  {#if showClone}
-    <CloneDialog
-      onClose={() => (showClone = false)}
-      onCloned={(p) => {
-        showClone = false;
-        void selectProject(p);
-      }}
-    />
-  {/if}
 </div>
 
+{#if showClone}
+  <CloneDialog
+    onClose={() => (showClone = false)}
+    onCloned={(p) => {
+      showClone = false;
+      void selectProject(p);
+    }}
+  />
+{/if}
+
 <style>
-  .picker-container {
-    max-width: 800px;
-    margin: 60px auto;
-    padding: 0 20px;
+  .picker-modal {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 84px 44px;
+    box-sizing: border-box;
+    max-width: min(890px, 94%);
+    max-height: 96%;
+    overflow-y: auto;
+    box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
   }
 
   .header {

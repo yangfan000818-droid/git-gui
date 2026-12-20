@@ -336,8 +336,7 @@
           <fieldset class="st-group">
             <legend>🪟 背景透明度</legend>
             <p class="st-hint">
-              仅对「透明深色」生效：0 为不透明，100
-              为主背景完全透明；面板会保留淡色底，文字和按钮保持可读。
+              0% 为不透明，100% 为主背景完全透明。弹窗和菜单使用磨砂玻璃效果。
             </p>
             <div class="opacity-row">
               <input

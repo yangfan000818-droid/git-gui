@@ -1,6 +1,8 @@
 mod ai;
 pub mod askpass;
 mod credentials;
+#[cfg(target_os = "macos")]
+mod glass;
 mod panic_log;
 
 use std::collections::HashMap;
@@ -2063,6 +2065,8 @@ pub fn run() {
         .manage(ConflictCtx::default())
         .manage(SessionApiKey::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            glass::set_glass_regions,
             get_last_project,
             get_recent_projects,
             add_recent_project,

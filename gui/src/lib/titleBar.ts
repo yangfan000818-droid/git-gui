@@ -1,8 +1,9 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-export function applyTitleBar(theme: string, transparency: number) {
+export function applyTitleBar(theme: string) {
   if (!/Mac/i.test(navigator.platform)) return;
   const style = theme === "transparent" ? "overlay" : "visible";
+  document.body.toggleAttribute("data-titlebar-overlay", style === "overlay");
   try {
     void getCurrentWindow()
       .setTitleBarStyle(style)

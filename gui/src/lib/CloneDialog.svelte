@@ -83,7 +83,9 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !cloning) onClose();
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    if (!cloning) onClose();
   }
 </script>
 

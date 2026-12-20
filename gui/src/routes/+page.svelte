@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { applyTitleBar } from "$lib/titleBar";
+  import { watchGlassRegions } from "$lib/glass";
   import { hasPendingConflict } from "$lib/conflictState";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
@@ -86,8 +87,10 @@
       Math.max(0, s.background_transparency ?? 30),
     );
     body.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-    applyTitleBar(s.theme, transparency);
+    applyTitleBar(s.theme);
   }
+
+  onMount(watchGlassRegions);
 
   // 启动时加载外观设置
   onMount(async () => {
@@ -1555,6 +1558,8 @@
 <svelte:window onkeydown={(e) => e.key === "Escape" && (showMore = false)} />
 
 <main>
+  <div class="titlebar-drag-region" data-tauri-drag-region></div>
+
   <!-- ── 项目选择器覆盖层 ── -->
   {#if showProjectPicker}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1563,14 +1568,10 @@
       role="dialog"
       aria-modal="true"
       tabindex="-1"
-      onclick={toggleProjectPicker}
+      onclick={(e) => e.target === e.currentTarget && toggleProjectPicker()}
       onkeydown={(e) => e.key === "Escape" && toggleProjectPicker()}
     >
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="picker-modal" onclick={(e) => e.stopPropagation()}>
-        <ProjectPicker onselect={openProject} />
-      </div>
+      <ProjectPicker onselect={openProject} />
     </div>
   {/if}
 
@@ -1581,7 +1582,7 @@
   <AskpassDialog />
 
   <!-- ── 顶栏 ── -->
-  <header class="topbar" data-tauri-drag-region>
+  <header class="topbar" data-tauri-drag-region="deep">
     <span class="logo">GitSail</span>
     <div class="path-bar">
       {#if project}
@@ -2713,10 +2714,6 @@
     position: relative;
     z-index: 2;
   }
-  /* 透明主题使用 overlay 标题栏：内容铺到窗口顶部，给红绿灯让出高度 */
-  :global(body[data-theme="transparent"]) .topbar {
-    padding-top: calc(var(--topbar-py, 8px) + 28px);
-  }
   /* Subtle top-edge accent line */
   .topbar::before {
     content: "";
@@ -2899,15 +2896,7 @@
     z-index: 1000;
     animation: overlay-in 0.2s ease;
   }
-  .picker-modal {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-lg);
-    padding: 24px;
-    max-width: 90%;
-    max-height: 90%;
-    overflow-y: auto;
-    box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
+  .picker-overlay > :global(.picker-modal) {
     animation: modal-in 0.25s ease;
   }
 

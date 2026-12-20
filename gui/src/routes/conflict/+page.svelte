@@ -66,7 +66,7 @@
         Math.max(0, s.background_transparency ?? 30),
       );
       b.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-      applyTitleBar(s.theme, transparency);
+      applyTitleBar(s.theme);
     } catch {
       document.body.setAttribute("data-theme", "neon-dark");
     }
@@ -319,7 +319,8 @@
   }
 </script>
 
-<div class="conflict-window" data-tauri-drag-region>
+<div class="conflict-window">
+  <div class="titlebar-drag-region" data-tauri-drag-region></div>
   {#if error}
     <pre class="cw-error">{error}</pre>
   {/if}
@@ -393,10 +394,6 @@
     color: var(--text-primary, #e6edf3);
     font-family:
       -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }
-  /* 透明主题使用 overlay 标题栏：给红绿灯让出高度 */
-  :global(body[data-theme="transparent"]) .conflict-window {
-    padding-top: 28px;
   }
 
   /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */

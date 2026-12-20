@@ -57,7 +57,7 @@
   color-scheme: dark;
 }
 
-/* Fade window surfaces together, not the text or elevated dialogs. */
+/* 主窗口底色随透明度设置变化，弹层单独控制对比度。 */
 body[data-theme="transparent"] {
   --window-bg-alpha: 0.7;
   background: rgba(13, 17, 23, var(--window-bg-alpha));
@@ -67,10 +67,86 @@ body[data-theme="transparent"] {
   --bg-elevated: rgba(28, 35, 51, 0.96);
   --bg-hover: rgba(33, 41, 59, var(--window-bg-alpha));
   --bg-active: rgba(41, 50, 72, var(--window-bg-alpha));
-  --topbar-bg: rgba(17, 25, 40, calc(var(--window-bg-alpha) * 0.5 / 0.7));
+  /* 完全透明的像素可能让鼠标穿透窗口，仅给可拖动的顶栏保留命中底色。 */
+  --topbar-bg: rgba(17, 25, 40, max(0.01, var(--window-bg-alpha) * 0.5 / 0.7));
   --text-secondary: #bcc7d2;
   --text-muted: #a6b2bf;
   --scanline-color: transparent;
+}
+
+/* macOS overlay 标题栏独占一行，避免更新提醒或冲突内容遮挡拖动区域。 */
+body[data-titlebar-overlay] .titlebar-drag-region {
+  flex: 0 0 28px;
+  background: var(--topbar-bg);
+}
+
+/* 系统材质提供额外的暗色底，启用后减轻网页层的着色。 */
+body[data-theme="transparent"][data-native-glass] {
+  --glass-opacity: 0.4;
+}
+
+/* 让面板本身采样背后的内容，遮罩只负责压暗。 */
+body[data-theme="transparent"] :is([role="dialog"], .update-overlay) {
+  background: rgba(3, 8, 18, 0.3);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+body[data-theme="transparent"]
+  :is(
+    [role="dialog"] > :first-child,
+    .update-overlay > :first-child,
+    .more-menu,
+    .root-menu,
+    .toast
+  ) {
+  --bg-void: rgba(7, 13, 23, 0.3);
+  --bg-base: rgba(9, 15, 24, 0.24);
+  --bg-surface: rgba(8, 15, 27, 0.36);
+  --bg-elevated: rgba(255, 255, 255, 0.06);
+  --bg-hover: rgba(186, 216, 255, 0.13);
+  --bg-active: rgba(125, 185, 255, 0.25);
+  --border-default: rgba(217, 233, 255, 0.2);
+  --border-dim: rgba(217, 233, 255, 0.12);
+  --text-primary: #f5f8fc;
+  --text-secondary: #d6e0eb;
+  --text-muted: #bdcbdc;
+  --accent-cyan: #8dccff;
+  background:
+    linear-gradient(145deg, rgba(208, 230, 255, 0.09), transparent 55%),
+    rgba(12, 22, 38, var(--glass-opacity, 0.75));
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  backdrop-filter: blur(24px) saturate(145%);
+}
+
+body[data-theme="transparent"]
+  :is(
+    [role="dialog"] > :first-child,
+    .update-overlay > :first-child,
+    .more-menu,
+    .root-menu
+  ) {
+  border-color: rgba(224, 237, 255, 0.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 16px 48px rgba(0, 0, 0, 0.32);
+}
+
+body[data-theme="transparent"] .st-header {
+  background: rgba(16, 26, 42, 0.44);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+body[data-theme="transparent"] :is(.reset-panel, .tag-panel) {
+  background: rgba(16, 26, 42, 0.74);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+body[data-theme="transparent"]
+  :is(.picker-modal .btn-browse, .clone-panel .btn-primary) {
+  color: #071323;
 }
 
 /* ─────────────────────────────────────────────
