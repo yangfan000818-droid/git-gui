@@ -97,6 +97,10 @@ fn setup_bare(dir: &Path) {
 fn clone_repo(remote: &Path, dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     git(dir, &["clone", "-q", remote.to_str().unwrap(), "."]);
+    configure_identity(dir);
+}
+
+fn configure_identity(dir: &Path) {
     git(dir, &["config", "user.email", "t@t"]);
     git(dir, &["config", "user.name", "tester"]);
 }
@@ -469,6 +473,7 @@ fn push_all_pushes_children_before_parent_and_handles_non_ff_and_conflict() {
     let work = base.join("work");
     clone_repo(&main_remote, &work);
     git(&work, &["submodule", "update", "--init"]);
+    configure_identity(&work.join("sub"));
     git(&work.join("sub"), &["checkout", "-q", "main"]);
 
     write_file(&work.join("sub"), "s.txt", "v2\n");
