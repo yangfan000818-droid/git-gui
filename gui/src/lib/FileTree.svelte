@@ -118,15 +118,14 @@
   // 大目录截断:每个展开目录默认只渲染前 DIR_CHILD_CAP 个子项(文件夹+文件合计),
   // 超出显示"展开全部"按钮;点击后移除截断,后续不再截断该目录。
   const DIR_CHILD_CAP = 300;
-  let cappedDirs = $state(new Set<string>());
+  let uncappedDirs = $state(new Set<string>());
 
   function uncapDir(path: string) {
-    const next = new Set(cappedDirs);
-    next.delete(path);
-    cappedDirs = next;
+    uncappedDirs = new Set(uncappedDirs).add(path);
   }
 
   function onActivate(e: KeyboardEvent, fn: () => void) {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       fn();
@@ -188,7 +187,7 @@
   </div>
   {#if open}
     {@const allKids = dir.dirs.length + dir.files.length}
-    {@const capped = !cappedDirs.has(dir.path) && allKids > DIR_CHILD_CAP}
+    {@const capped = !uncappedDirs.has(dir.path) && allKids > DIR_CHILD_CAP}
     {#each dir.dirs as d, ki (d.path)}
       {#if !capped || ki < DIR_CHILD_CAP}
         {@render treeDir(d, depth + 1)}

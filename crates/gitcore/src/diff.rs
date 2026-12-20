@@ -11,7 +11,7 @@ pub struct DiffOptions {
 
 /// 获取 diff 输出。
 pub(crate) fn diff(repo: &Repo, opts: &DiffOptions) -> Result<String, Error> {
-    let mut args = vec!["diff"];
+    let mut args = vec!["--literal-pathspecs", "diff"];
     if opts.cached {
         args.push("--cached");
     }

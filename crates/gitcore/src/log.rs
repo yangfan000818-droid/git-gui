@@ -498,6 +498,7 @@ pub(crate) fn file_history(
 ) -> Result<Vec<LogEntry>, Error> {
     let max_count_str = format!("-{}", opts.max_count);
     let mut args = vec![
+        "--literal-pathspecs",
         "log",
         "--follow",
         "--pretty=format:%H%x00%h%x00%s%x00%an%x00%ai",

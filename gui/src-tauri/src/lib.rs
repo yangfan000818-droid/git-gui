@@ -857,10 +857,11 @@ async fn repo_stash_push(
 
 /// 应用指定 stash(保留 stash)。
 #[tauri::command]
-async fn repo_stash_apply(path: String, reff: String) -> Result<(), String> {
+async fn repo_stash_apply(path: String, reff: String, oid: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_apply(&reff).map_err(|e| e.to_string())
+        repo.stash_apply_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -868,10 +869,15 @@ async fn repo_stash_apply(path: String, reff: String) -> Result<(), String> {
 
 /// 弹出指定 stash(应用 + 删除;冲突则保留 stash)。
 #[tauri::command]
-async fn repo_stash_pop(path: String, reff: String) -> Result<PopResult, String> {
+async fn repo_stash_pop(
+    path: String,
+    reff: String,
+    oid: Option<String>,
+) -> Result<PopResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_pop(&reff).map_err(|e| e.to_string())
+        repo.stash_pop_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -879,10 +885,15 @@ async fn repo_stash_pop(path: String, reff: String) -> Result<PopResult, String>
 
 /// 丢弃指定 stash。返回撤销凭据。
 #[tauri::command]
-async fn repo_stash_drop(path: String, reff: String) -> Result<gitcore::UndoAction, String> {
+async fn repo_stash_drop(
+    path: String,
+    reff: String,
+    oid: Option<String>,
+) -> Result<gitcore::UndoAction, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_drop(&reff).map_err(|e| e.to_string())
+        repo.stash_drop_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -326,6 +326,7 @@ pub(crate) fn commit_file_diff(
 ) -> Result<Option<FileDiff>, Error> {
     let path_str = file_path.to_string_lossy().to_string();
     let text = repo.git(&[
+        "--literal-pathspecs",
         "-c",
         "diff.noprefix=false",
         "-c",
@@ -384,7 +385,7 @@ pub(crate) fn untracked_file(repo: &Repo, path: &str) -> Option<FileDiff> {
     }
 
     let ends_with_newline = text.ends_with('\n');
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
     let n = lines.len();
     let mut raw = format!("@@ -0,0 +1,{n} @@\n");
     let mut diff_lines = Vec::with_capacity(n);
@@ -425,7 +426,7 @@ pub(crate) fn stage_lines(
     if selected.is_empty() {
         return Ok(());
     }
-    apply_cached(repo, &partial_patch(file, hunk, selected), false)
+    apply_cached(repo, &partial_patch(file, hunk, selected, false), false)
 }
 
 /// 取消暂存某文件某 hunk 中"选中的行"(`file`/`hunk` 取自 staged_diff)。
@@ -438,49 +439,65 @@ pub(crate) fn unstage_lines(
     if selected.is_empty() {
         return Ok(());
     }
-    apply_cached(repo, &partial_patch(file, hunk, selected), true)
+    apply_cached(repo, &partial_patch(file, hunk, selected, true), true)
 }
 
-/// 构造只含选中行的 patch:
-/// 未选中的新增行丢弃(不进 index),未选中的删除行转为上下文(该行仍在 index),据此重算行数。
-fn partial_patch(file: &FileDiff, hunk: &Hunk, selected: &[usize]) -> String {
+/// 未选中的行只保留索引里已有的内容作上下文。暂存时索引是旧侧，取消时是新侧。
+fn partial_patch(file: &FileDiff, hunk: &Hunk, selected: &[usize], reverse: bool) -> String {
     let sel: std::collections::HashSet<usize> = selected.iter().copied().collect();
     let mut body = String::new();
     let mut old_count = 0u32;
     let mut new_count = 0u32;
+    // EOF 无换行标记只在原始补丁里，跟随它所描述的那一行一起保留或丢弃。
+    let mut raw = hunk.raw.split_inclusive('\n').skip(1).peekable();
     for (i, line) in hunk.lines.iter().enumerate() {
-        match line.kind {
-            LineKind::Context => {
-                push_line(&mut body, ' ', &line.content);
-                old_count += 1;
-                new_count += 1;
-            }
-            LineKind::Added => {
-                if sel.contains(&i) {
-                    push_line(&mut body, '+', &line.content);
-                    new_count += 1;
-                }
-                // 未选中的新增:丢弃。
-            }
-            LineKind::Removed => {
-                if sel.contains(&i) {
+        raw.next();
+        let mut eof = raw.next_if(|s| s.starts_with('\\'));
+        let mut marker = match line.kind {
+            LineKind::Added if sel.contains(&i) => '+',
+            LineKind::Removed if sel.contains(&i) => '-',
+            LineKind::Added if !reverse => continue,
+            LineKind::Removed if reverse => continue,
+            _ => ' ',
+        };
+        // 旧末行保留且后面还有新增行时，它在结果中需要换行。正向补丁要显式
+        // 替换旧末行，反向补丁恢复该行时直接使用带换行的版本。
+        if let Some(note) = eof {
+            if line.kind == LineKind::Removed
+                && sel.contains(&i) == reverse
+                && (i + 1..hunk.lines.len()).any(|j| sel.contains(&j) != reverse)
+            {
+                eof = None;
+                if !reverse {
                     push_line(&mut body, '-', &line.content);
+                    body.push_str(note);
                     old_count += 1;
-                } else {
-                    // 未选中的删除:该行仍在 index,作为上下文保留。
-                    push_line(&mut body, ' ', &line.content);
-                    old_count += 1;
-                    new_count += 1;
+                    marker = '+';
                 }
             }
         }
+        push_line(&mut body, marker, &line.content);
+        if let Some(note) = eof {
+            body.push_str(note);
+        }
+        old_count += u32::from(marker != '+');
+        new_count += u32::from(marker != '-');
     }
-    let header = format!(
-        "@@ -{},{} +{},{} @@\n",
-        hunk.old_start, old_count, hunk.new_start, new_count
-    );
     let mut patch = file.header_raw.clone();
-    patch.push_str(&header);
+    let mut old_start = hunk.old_start;
+    let mut new_start = hunk.new_start;
+    // 部分撤回新增或部分暂存删除时，文件在两侧都存在，不能继续使用 /dev/null。
+    if old_count > 0 && new_count > 0 && (old_start == 0 || new_start == 0) {
+        let prefix = if reverse { "+++ " } else { "--- " };
+        if let Some(path) = file.header_raw.lines().find_map(|s| s.strip_prefix(prefix)) {
+            patch = format!("--- {path}\n+++ {path}\n");
+        }
+        old_start = old_start.max(1);
+        new_start = new_start.max(1);
+    }
+    patch.push_str(&format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    ));
     patch.push_str(&body);
     patch
 }

@@ -246,7 +246,7 @@ impl Repo {
 
     /// 执行一次危险操作的撤销(凭据来自对应操作的返回值)。
     pub fn undo(&self, action: &UndoAction) -> Result<(), Error> {
-        undo::undo(self, action)
+        self.with_write_lock(|| undo::undo(self, action))
     }
 
     /// 列出所有远程仓库。
@@ -355,7 +355,7 @@ impl Repo {
     /// 回滚指定文件的改动(stash 兜底,可在 Stash 视图 pop 找回)。
     /// 有实际改动时返回撤销凭据(一键找回兜底 stash)。
     pub fn discard(&self, paths: &[&Path]) -> Result<Option<UndoAction>, Error> {
-        stage::discard_files(self, paths)
+        self.with_write_lock(|| stage::discard_files(self, paths))
     }
 
     /// 暂存所有改动和未跟踪文件。
@@ -546,6 +546,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -559,8 +560,25 @@ impl Repo {
         if let Some(fd) = hunk::parse(&text).into_iter().next() {
             return Ok(Some(fd));
         }
-        // git diff 不含未跟踪文件,补成"全新增"。
-        Ok(hunk::untracked_file(self, p))
+        self.untracked_diff(p)
+    }
+
+    // 刷新时文件可能已变干净。只把仍属未跟踪的文件补成全新增。
+    fn untracked_diff(&self, p: &str) -> Result<Option<FileDiff>, Error> {
+        let others = self.git(&[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            p,
+        ])?;
+        if others.split_terminator('\0').any(|path| path == p) {
+            Ok(hunk::untracked_file(self, p))
+        } else {
+            Ok(None)
+        }
     }
 
     /// 单个文件的已暂存 diff(懒加载用)。文件无已暂存改动时返回 None。
@@ -569,6 +587,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -661,6 +680,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -675,14 +695,7 @@ impl Repo {
         if let Some(fd) = hunk::parse(&text).into_iter().next() {
             return Ok(Some(fd));
         }
-        let tracked = self
-            .git_checked(&["ls-files", "--error-unmatch", "--", p])?
-            .success;
-        if tracked {
-            Ok(None)
-        } else {
-            Ok(hunk::untracked_file(self, p))
-        }
+        self.untracked_diff(p)
     }
 
     /// 逐行 blame 一个文件(每行的作者/提交)。
@@ -702,22 +715,37 @@ impl Repo {
 
     /// 创建新的 stash；可选 paths 仅储藏部分文件。
     pub fn stash_push(&self, message: Option<&str>, paths: Option<&[String]>) -> Result<(), Error> {
-        stash::stash_push(self, message, paths)
+        self.with_write_lock(|| stash::stash_push(self, message, paths))
     }
 
     /// 应用指定 stash。
     pub fn stash_apply(&self, reff: &str) -> Result<(), Error> {
-        stash::stash_apply(self, reff)
+        self.stash_apply_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_apply_checked(&self, reff: &str, oid: Option<&str>) -> Result<(), Error> {
+        self.with_write_lock(|| stash::stash_apply(self, reff, oid))
     }
 
     /// 弹出指定 stash。
     pub fn stash_pop(&self, reff: &str) -> Result<PopResult, Error> {
-        stash::stash_pop(self, reff)
+        self.stash_pop_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_pop_checked(&self, reff: &str, oid: Option<&str>) -> Result<PopResult, Error> {
+        self.with_write_lock(|| stash::stash_pop(self, reff, oid))
     }
 
     /// 丢弃指定 stash,返回撤销凭据(塞回列表用)。
     pub fn stash_drop(&self, reff: &str) -> Result<UndoAction, Error> {
-        stash::stash_drop(self, reff)
+        self.stash_drop_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_drop_checked(&self, reff: &str, oid: Option<&str>) -> Result<UndoAction, Error> {
+        self.with_write_lock(|| stash::stash_drop(self, reff, oid))
     }
 
     /// 列出所有子仓库。

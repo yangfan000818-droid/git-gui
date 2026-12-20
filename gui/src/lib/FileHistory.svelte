@@ -43,6 +43,7 @@
   let diff: FileDiff | null = $state(null);
   let loading = $state(true);
   let diffLoading = $state(false);
+  let diffRequest = 0;
   let error = $state(""); // 列表加载错误
   let diffError = $state(""); // diff 加载错误(独立,避免污染左侧列表)
 
@@ -65,20 +66,22 @@
   });
 
   async function selectCommit(commit: LogEntry) {
+    const request = ++diffRequest;
     selectedCommit = commit;
     diffLoading = true;
     diff = null;
     diffError = "";
     try {
-      diff = await invoke<FileDiff | null>("repo_commit_file_diff", {
+      const result = await invoke<FileDiff | null>("repo_commit_file_diff", {
         path,
         sha: commit.full_sha,
         filePath,
       });
+      if (request === diffRequest) diff = result;
     } catch (e) {
-      diffError = String(e);
+      if (request === diffRequest) diffError = String(e);
     } finally {
-      diffLoading = false;
+      if (request === diffRequest) diffLoading = false;
     }
   }
 

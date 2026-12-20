@@ -1,29 +1,32 @@
 use crate::{Error, Repo};
 use std::path::Path;
 
-/// 暂存指定文件。
-pub(crate) fn stage_files(repo: &Repo, paths: &[&Path]) -> Result<(), Error> {
+fn run_for_paths(repo: &Repo, command: &[&str], paths: &[&Path]) -> Result<(), Error> {
     if paths.is_empty() {
         return Ok(());
     }
-    let args: Vec<&str> = std::iter::once("add")
-        .chain(paths.iter().map(|p| p.as_os_str().to_str().unwrap()))
-        .collect();
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend_from_slice(command);
+    args.push("--");
+    for path in paths {
+        args.push(
+            path.to_str()
+                .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?,
+        );
+    }
     repo.git(&args)?;
     Ok(())
 }
 
+/// 暂存指定文件。
+pub(crate) fn stage_files(repo: &Repo, paths: &[&Path]) -> Result<(), Error> {
+    run_for_paths(repo, &["add"], paths)
+}
+
 /// 取消暂存指定文件。
 pub(crate) fn unstage_files(repo: &Repo, paths: &[&Path]) -> Result<(), Error> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let args: Vec<&str> = std::iter::once("restore")
-        .chain(std::iter::once("--staged"))
-        .chain(paths.iter().map(|p| p.as_os_str().to_str().unwrap()))
-        .collect();
-    repo.git(&args)?;
-    Ok(())
+    // 带路径的 reset 只更新索引，首次提交前也可用。
+    run_for_paths(repo, &["reset", "-q"], paths)
 }
 
 /// 暂存所有改动和未跟踪文件。
@@ -48,15 +51,13 @@ pub(crate) fn discard_files(
     if paths.is_empty() {
         return Ok(None);
     }
-    let mut args: Vec<&str> = vec![
+    let args = [
         "stash",
         "push",
         "--include-untracked",
         "-m",
         "GitSail discard 兜底",
-        "--",
     ];
-    args.extend(paths.iter().map(|p| p.as_os_str().to_str().unwrap()));
     // 按 stash 栈顶前后是否变化判断是否真的建出了兜底,不匹配 "No local changes" 文案:
     // 本地化的 git 输出译文,匹配不上会把栈顶一个无关的旧 stash 记成撤销凭据。
     let stash_top = || -> Result<Option<String>, Error> {
@@ -64,14 +65,7 @@ pub(crate) fn discard_files(
         Ok(out.success.then(|| out.stdout.trim().to_string()))
     };
     let before = stash_top()?;
-    let out = repo.git_checked(&args)?;
-    if !out.success {
-        return Err(Error::Git {
-            args: args.iter().map(|s| s.to_string()).collect(),
-            code: out.code,
-            stderr: out.stderr,
-        });
-    }
+    run_for_paths(repo, &args, paths)?;
     // 无改动时 push 也是 exit 0 但不建 stash,栈顶不变。
     // 新建的兜底在栈顶;记 commit sha(stash@{N} 会漂移,sha 不会)。
     match stash_top()? {

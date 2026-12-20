@@ -140,6 +140,7 @@
   let selectedFilePath = $state<string | null>(null); // 选中文件路径(列表高亮 + 懒加载键)
   let selectedFile = $state<FileDiff | null>(null); // 懒加载的完整 diff
   let diffLoading = $state(false);
+  let diffRequest = 0;
   let activeList = $state<"unstaged" | "staged">("unstaged");
   let loading = $state(false);
   let error = $state("");
@@ -440,7 +441,7 @@
   // 提交单个变更集:只提交该组文件(工作区内容,经 commit_paths 隔离其它已暂存改动)。
   async function commitChangelist(repo: RepoView, files: FileEntry[]) {
     const message = commitMessage.trim();
-    if (!message || files.length === 0) return;
+    if (operating || amendMode || !message || files.length === 0) return;
     operating = true;
     error = "";
     commitResult = "";
@@ -462,6 +463,9 @@
   }
   let totalUnstaged = $derived(
     repos.reduce((n, r) => n + r.unstaged.length, 0),
+  );
+  let hasChangelistFiles = $derived(
+    repos.some((r) => r.unstaged.length > 0 && clActive(r.path)),
   );
   let stagedRepos = $derived(repos.filter((r) => r.staged.length > 0));
   let totalStaged = $derived(
@@ -608,14 +612,16 @@
     if (selectedRepoPath && selectedFilePath) {
       const repo = repos.find((r) => r.path === selectedRepoPath);
       if (repo) {
-        if (repo.unstaged.find((f) => f.path === selectedFilePath)) {
-          activeList = "unstaged";
-          await loadDiff(selectedRepoPath, selectedFilePath, "unstaged", true);
+        // 部分暂存时同一文件会出现在两边。仅在原列表已无此文件时切换。
+        if (repo[activeList].some((f) => f.path === selectedFilePath)) {
+          await loadDiff(selectedRepoPath, selectedFilePath, activeList, true);
           return;
         }
-        if (repo.staged.find((f) => f.path === selectedFilePath)) {
-          activeList = "staged";
-          await loadDiff(selectedRepoPath, selectedFilePath, "staged", true);
+        const other = activeList === "staged" ? "unstaged" : "staged";
+        if (repo[other].some((f) => f.path === selectedFilePath)) {
+          activeList = other;
+          selectedLines = new Map();
+          await loadDiff(selectedRepoPath, selectedFilePath, other);
           return;
         }
       }
@@ -630,6 +636,7 @@
   }
 
   function clearFileSelection() {
+    diffRequest++;
     selectedRepoPath = null;
     selectedFilePath = null;
     selectedFile = null;
@@ -660,11 +667,8 @@
     list: "unstaged" | "staged",
     keepStale = false,
   ) {
+    const request = ++diffRequest;
     const prev = keepStale ? selectedFile : null;
-    const stillSelected = () =>
-      selectedRepoPath === repoPath &&
-      selectedFilePath === filePath &&
-      activeList === list;
     if (!keepStale) diffLoading = true;
     try {
       const cmd =
@@ -675,15 +679,16 @@
         path: repoPath,
         file: filePath,
       });
-      if (!stillSelected()) return;
+      if (request !== diffRequest) return;
       selectedFile = next;
       if (keepStale && !sameDiff(prev, next)) selectedLines = new Map();
     } catch (e) {
-      if (!stillSelected()) return;
+      if (request !== diffRequest) return;
       error = String(e);
       selectedFile = null;
+      selectedLines = new Map();
     } finally {
-      if (stillSelected()) diffLoading = false;
+      if (request === diffRequest) diffLoading = false;
     }
   }
 
@@ -784,15 +789,15 @@
   }
 
   async function discardPaths(repoPath: string, paths: string[]) {
-    if (paths.length === 0) return;
+    if (operating || paths.length === 0) return;
     const msg =
       paths.length === 1
         ? `确定丢弃 ${paths[0]} 的改动?（stash 保存可找回）`
         : `确定丢弃这 ${paths.length} 个文件的改动?（stash 保存可找回）`;
-    if (!(await ask(msg, { title: "丢弃改动", kind: "warning" }))) return;
     operating = true;
-    error = "";
     try {
+      if (!(await ask(msg, { title: "丢弃改动", kind: "warning" }))) return;
+      error = "";
       const undo = await invoke("repo_discard", {
         path: repoPath,
         files: paths,
@@ -809,42 +814,54 @@
     }
   }
 
-  // amend 期间锁定目标仓库,避免用其它仓库的提交信息修改 HEAD。
+  // 异步预填期间可能已取消、重新进入 amend 或手动修改了信息。
+  let amendRequest = 0;
+  let draftBeforeAmend = "";
   async function toggleAmend(checked: boolean) {
+    const request = ++amendRequest;
     amendMode = checked;
     if (checked) {
       const target = path;
+      draftBeforeAmend = commitMessage;
+      commitMessage = "";
       try {
         const message = await invoke<string>("repo_commit_message", {
           path: target,
           sha: "HEAD",
         });
-        if (amendMode && path === target) commitMessage = message;
+        if (
+          request === amendRequest &&
+          amendMode &&
+          path === target &&
+          !commitMessage
+        )
+          commitMessage = message;
       } catch (e) {
-        if (path !== target) return;
+        if (request !== amendRequest || !amendMode || path !== target) return;
         error = String(e);
         amendMode = false;
+        commitMessage = draftBeforeAmend;
       }
     } else {
-      commitMessage = "";
+      commitMessage = draftBeforeAmend;
     }
   }
 
   async function doAmend() {
-    if (!activeRepo || !commitMessage.trim()) return;
+    if (operating || !amendMode || !activeRepo || !commitMessage.trim()) return;
     const target = path;
-    if (!(await runPrecommitCheck([target])) || target !== path) return;
     operating = true;
     error = "";
     commitResult = "";
     const message = commitMessage;
     try {
+      if (!(await runPrecommitCheck([target])) || target !== path) return;
       await invoke<string>("repo_commit", {
         path: target,
         message,
         amend: true,
       });
-      commitMessage = "";
+      commitMessage = draftBeforeAmend;
       amendMode = false;
       commitResult = "已修改" + amendLabel + "上次提交";
       await refresh();
@@ -1960,6 +1977,7 @@
                             <button
                               class="cl-commit-btn"
                               disabled={operating ||
+                                amendMode ||
                                 !commitMessage.trim() ||
                                 g.files.length === 0}
                               title="只提交此变更集的文件(忽略其它已暂存改动)"
@@ -2162,6 +2180,13 @@
               修改{amendLabel}上次提交（amend）
             </label>
             {#if aiEnabled && !amendMode && totalStaged > 0}
+              {#if hasChangelistFiles}
+                <textarea
+                  bind:value={commitMessage}
+                  placeholder="变更集提交信息"
+                  rows={2}
+                  disabled={operating}></textarea>
+              {/if}
               <!-- ── AI 多框列表:每仓库独立 message + 生成按钮 ── -->
               <div class="ai-commit-list">
                 <button
@@ -2203,7 +2228,7 @@
                   >提交全部（{totalStaged} 个文件）</button
                 >
               </div>
-            {:else if totalStaged === 0 && !amendMode}
+            {:else if totalStaged === 0 && !amendMode && !hasChangelistFiles}
               <p class="muted">暂存文件以创建提交</p>
             {:else}
               <textarea
@@ -2215,8 +2240,10 @@
                 <p class="commit-targets muted">
                   仅修改{amendLabel}的上次提交
                 </p>
-              {:else}
+              {:else if totalStaged}
                 <p class="commit-targets">将提交：{commitSummary}</p>
+              {:else}
+                <p class="commit-targets muted">填写信息后可在变更集旁提交</p>
               {/if}
               <div class="commit-bar">
                 {#if !amendMode}
@@ -2235,7 +2262,7 @@
                   class="btn-commit"
                   disabled={operating ||
                     !commitMessage.trim() ||
-                    (amendMode && !activeRepo)}
+                    (amendMode ? !activeRepo : !totalStaged)}
                   onclick={amendMode ? doAmend : doCommit}
                   title={amendMode
                     ? "用当前消息修改" +

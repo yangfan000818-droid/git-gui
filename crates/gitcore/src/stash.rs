@@ -55,18 +55,14 @@ struct AutoEntry {
 }
 
 fn autostashes(repo: &Repo) -> Result<Vec<AutoEntry>, Error> {
-    let list = repo.git(&["stash", "list", "--format=%gd%x00%H%x00%gs"])?;
-    Ok(list
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\0');
-            let reff = fields.next()?;
-            let oid = fields.next()?;
-            let label = extract_autostash_label(fields.next()?)?;
+    Ok(list_stashes(repo)?
+        .into_iter()
+        .filter_map(|entry| {
+            let label = extract_autostash_label(&entry.message)?;
             Some(AutoEntry {
                 label: label.into(),
-                reff: reff.into(),
-                oid: oid.into(),
+                reff: entry.reff,
+                oid: entry.oid,
             })
         })
         .collect())
@@ -272,6 +268,8 @@ pub(crate) fn find_autostash(
 pub struct StashEntry {
     /// stash@{N} 引用。
     pub reff: String,
+    /// 引用序号会移动，确认时用对象 ID 校验选中的储藏。
+    pub oid: String,
     /// stash 消息。
     pub message: String,
     /// 来源分支。
@@ -280,22 +278,23 @@ pub struct StashEntry {
 
 /// 列出所有 stash。
 pub(crate) fn list_stashes(repo: &Repo) -> Result<Vec<StashEntry>, Error> {
-    let output = repo.git(&["stash", "list", "--pretty=format:%gd%x00%gs%x00%h:%s"])?;
+    let output = repo.git(&["stash", "list", "--format=%gd%x00%H%x00%gs"])?;
     let mut stashes = Vec::new();
     for line in output.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('\0').collect();
-        if parts.len() < 2 {
+        let mut fields = line.splitn(3, '\0');
+        let (Some(reff), Some(oid), Some(subject)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
-        }
-        let reff = parts[0].to_string();
+        };
         // git stash 默认消息格式: "WIP on <branch>: <commit>"
         // 自定义消息: "<custom>"
-        let (branch, message) = parse_stash_message(parts[1]);
+        let (branch, message) = parse_stash_message(subject);
         stashes.push(StashEntry {
-            reff,
+            reff: reff.into(),
+            oid: oid.into(),
             message,
             branch,
         });
@@ -331,7 +330,12 @@ pub(crate) fn stash_push(
     message: Option<&str>,
     paths: Option<&[String]>,
 ) -> Result<(), Error> {
-    let mut args: Vec<&str> = vec!["stash", "push", "--include-untracked"];
+    let mut args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "stash",
+        "push",
+        "--include-untracked",
+    ];
     if let Some(msg) = message {
         if !msg.is_empty() {
             args.push("-m");
@@ -350,22 +354,47 @@ pub(crate) fn stash_push(
     Ok(())
 }
 
+// 列表打开后可能有其它工作树增删储藏，操作前核对序号当前对应的对象。
+fn verify_stash(repo: &Repo, reff: &str, oid: Option<&str>) -> Result<String, Error> {
+    let current = repo.git_checked(&["rev-parse", "--verify", "--end-of-options", reff])?;
+    let sha = current.stdout.trim();
+    if !current.success || oid.is_some_and(|expected| expected != sha) {
+        return Err(Error::Precondition("储藏列表已变化，请重新选择储藏".into()));
+    }
+    Ok(sha.to_owned())
+}
+
 /// 应用指定 stash（保留 stash）。
-pub(crate) fn stash_apply(repo: &Repo, reff: &str) -> Result<(), Error> {
-    repo.git(&["stash", "apply", reff])?;
+pub(crate) fn stash_apply(repo: &Repo, reff: &str, oid: Option<&str>) -> Result<(), Error> {
+    if oid.is_some() {
+        verify_stash(repo, reff, oid)?;
+    }
+    repo.git(&["stash", "apply", oid.unwrap_or(reff)])?;
     Ok(())
 }
 
 /// 弹出指定 stash（apply + drop，冲突时保留）。
-pub(crate) fn stash_pop(repo: &Repo, reff: &str) -> Result<PopResult, Error> {
-    let out = repo.git_checked(&["stash", "pop", reff])?;
+pub(crate) fn stash_pop(repo: &Repo, reff: &str, oid: Option<&str>) -> Result<PopResult, Error> {
+    let args = if let Some(expected) = oid {
+        verify_stash(repo, reff, oid)?;
+        ["stash", "apply", expected]
+    } else {
+        ["stash", "pop", reff]
+    };
+    let out = repo.git_checked(&args)?;
     if out.success {
+        if oid.is_some() {
+            // 应用可能耗时，删除前再次核对，期间列表有变化则保留备份。
+            verify_stash(repo, reff, oid)
+                .and_then(|_| repo.git(&["stash", "drop", reff]))
+                .map_err(|e| Error::Precondition(format!("储藏已应用，清理失败。{e}")))?;
+        }
         Ok(PopResult::Clean)
     } else {
         let files = crate::conflict::conflicted_files(repo)?;
         if files.is_empty() {
             return Err(Error::Git {
-                args: vec!["stash".into(), "pop".into(), reff.into()],
+                args: args.iter().map(|s| s.to_string()).collect(),
                 code: out.code,
                 stderr: out.stderr,
             });
@@ -375,13 +404,17 @@ pub(crate) fn stash_pop(repo: &Repo, reff: &str) -> Result<PopResult, Error> {
 }
 
 /// 丢弃指定 stash。返回撤销凭据(commit sha + 消息,供 `stash store` 塞回)。
-pub(crate) fn stash_drop(repo: &Repo, reff: &str) -> Result<crate::undo::UndoAction, Error> {
-    let sha = repo.git(&["rev-parse", reff])?.trim().to_string();
+pub(crate) fn stash_drop(
+    repo: &Repo,
+    reff: &str,
+    oid: Option<&str>,
+) -> Result<crate::undo::UndoAction, Error> {
     // %gs = reflog subject,即 stash list 展示的消息(如 "On main: xxx")。
     let message = repo
         .git(&["log", "-g", "-1", "--pretty=format:%gs", reff])?
         .trim()
         .to_string();
+    let sha = verify_stash(repo, reff, oid)?;
     repo.git(&["stash", "drop", reff])?;
     Ok(crate::undo::UndoAction::RestoreStash { sha, message })
 }

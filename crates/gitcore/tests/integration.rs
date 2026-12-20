@@ -1215,6 +1215,72 @@ fn discard_reverts_to_head_with_stash_backup() {
 }
 
 #[test]
+fn file_actions_use_literal_paths() {
+    let dir = init_repo("literal-actions");
+    let repo = Repo::open(&dir).unwrap();
+    let file = Path::new("[id].ts");
+    let option = Path::new("-a");
+    for name in ["[id].ts", "i.ts", "-a"] {
+        write(&dir, name, "base\n");
+    }
+    repo.stage(&[option]).unwrap();
+    repo.unstage(&[option]).unwrap();
+    assert!(repo.staged_diff().unwrap().is_empty());
+    commit_all(&dir, "base");
+    write(&dir, "i.ts", "other\n");
+    commit_all(&dir, "other");
+    let history = repo.file_history(file, &Default::default()).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(repo.commit_file_diff("HEAD", file).unwrap().is_none());
+
+    write(&dir, "i.ts", "unrelated\n");
+    assert!(repo.file_unstaged_diff(file).unwrap().is_none());
+    assert!(repo.file_diff_vs_head(file).unwrap().is_none());
+    write(&dir, "[id].ts", "chosen\n");
+    repo.stage(&[file]).unwrap();
+    assert_eq!(
+        git_out(&dir, &["diff", "--cached", "--name-only"]),
+        "[id].ts"
+    );
+    repo.stage(&[Path::new("i.ts")]).unwrap();
+    repo.unstage(&[file]).unwrap();
+    assert!(repo.file_staged_diff(file).unwrap().is_none());
+    assert_eq!(git_out(&dir, &["diff", "--cached", "--name-only"]), "i.ts");
+    repo.commit_paths("chosen", &["[id].ts".into()], false)
+        .unwrap();
+    assert_eq!(git_out(&dir, &["show", "HEAD:i.ts"]), "other");
+    assert_eq!(git_out(&dir, &["show", ":i.ts"]), "unrelated");
+    assert_eq!(git_out(&dir, &["show", "HEAD:[id].ts"]), "chosen");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selective_stash_and_discard_use_literal_paths() {
+    let dir = init_repo("literal-stash");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "[id].ts", "base");
+    write(&dir, "i.ts", "base");
+    commit_all(&dir, "base");
+    write(&dir, "[id].ts", "chosen");
+    write(&dir, "i.ts", "unrelated");
+    repo.stash_push(None, Some(&["[id].ts".into()])).unwrap();
+    assert_eq!(git_out(&dir, &["diff", "--name-only"]), "i.ts");
+    repo.stash_pop("stash@{0}").unwrap();
+    let undo = repo.discard(&[Path::new("[id].ts")]).unwrap().unwrap();
+    assert_eq!(git_out(&dir, &["diff", "--name-only"]), "i.ts");
+    repo.undo(&undo).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("[id].ts")).unwrap(),
+        "chosen"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("i.ts")).unwrap(),
+        "unrelated"
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn stage_hunk_stages_only_selected_change() {
     let dir = init_repo("sh");
     write(&dir, "f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
@@ -1303,6 +1369,67 @@ fn stage_lines_stages_only_selected_lines() {
         .collect();
     assert_eq!(unstaged_added, vec!["c"], "工作区还剩未选的 c");
 
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn unstage_lines_keeps_adjacent_changes_in_index() {
+    let dir = init_repo("unstage-lines");
+    write(&dir, "f", "a\nb\nc\nd\n");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "f", "a\nx\ny\nd\n");
+    repo.stage_all().unwrap();
+    let file = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(file, &file.hunks[0], &[1, 3]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":f"]), "a\nb\ny\nd");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f")).unwrap(),
+        "a\nx\ny\nd\n"
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selected_lines_handle_created_and_deleted_files() {
+    let dir = init_repo("partial-new-delete");
+    write(&dir, "deleted file", "a\nb\nc\n");
+    commit_all(&dir, "base");
+    std::fs::remove_file(dir.join("deleted file")).unwrap();
+    write(&dir, "new file", "a\nb\nc\n");
+    let repo = Repo::open(&dir).unwrap();
+    repo.stage(&[Path::new("new file")]).unwrap();
+    let new = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(new, &new.hunks[0], &[1]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":new file"]), "a\nc");
+    let deleted = repo
+        .file_unstaged_diff(Path::new("deleted file"))
+        .unwrap()
+        .unwrap();
+    repo.stage_lines(&deleted, &deleted.hunks[0], &[1]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":deleted file"]), "a\nc");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selected_lines_preserve_missing_trailing_newline() {
+    let dir = init_repo("partial-no-newline");
+    write(&dir, "f", "a\nb\nc");
+    commit_all(&dir, "base");
+    write(&dir, "f", "A\nb\nC");
+    let repo = Repo::open(&dir).unwrap();
+    let file = &repo.unstaged_diff().unwrap()[0];
+    repo.stage_lines(file, &file.hunks[0], &[3, 4]).unwrap();
+    let index = || repo.cat_file_at_rev("", Path::new("f")).unwrap();
+    assert_eq!(index(), "a\nb\nC");
+    // 单独保留旧末行或只选新增行时，需要在两个版本之间补一个换行。
+    repo.unstage_all().unwrap();
+    repo.stage_lines(file, &file.hunks[0], &[4]).unwrap();
+    assert_eq!(index(), "a\nb\nc\nC");
+    repo.stage_all().unwrap();
+    let staged = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(staged, &staged.hunks[0], &[3]).unwrap();
+    assert_eq!(index(), "A\nb\nc\nC");
     cleanup(&[&dir]);
 }
 
@@ -1893,6 +2020,29 @@ fn smart_switch_dirty_conflicting_reports_stash_conflict() {
     let stash_list = Repo::open(&dir).unwrap().stashes().unwrap();
     assert!(!stash_list.is_empty(), "贴回冲突时 stash 应保留");
 
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn stash_actions_reject_shifted_entries() {
+    let dir = init_repo("stash-shift");
+    write(&dir, "f", "base");
+    commit_all(&dir, "init");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "f", "first");
+    repo.stash_push(Some("wip"), None).unwrap();
+    let entry = &repo.stashes().unwrap()[0];
+    write(&dir, "f", "second");
+    repo.stash_push(Some("wip"), None).unwrap();
+    let oid = Some(entry.oid.as_str());
+    assert!(repo.stash_apply_checked(&entry.reff, oid).is_err());
+    assert!(repo.stash_pop_checked(&entry.reff, oid).is_err());
+    assert!(repo.stash_drop_checked(&entry.reff, oid).is_err());
+    assert!(!repo.status().unwrap().dirty);
+    assert_eq!(repo.stashes().unwrap().len(), 2);
+    repo.stash_pop_checked("stash@{1}", oid).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "first");
+    assert_eq!(repo.stashes().unwrap().len(), 1);
     cleanup(&[&dir]);
 }
 
