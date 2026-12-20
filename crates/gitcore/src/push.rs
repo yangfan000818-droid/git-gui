@@ -55,23 +55,9 @@ pub(crate) fn push(repo: &Repo) -> Result<PushOutcome, Error> {
     }
 
     // 子模块可能未推送或没有上游。父仓只发布可从远端获取的子模块提交。
-    let result = repo.git_checked(&["push", "--recurse-submodules=check"])?;
-    if result.success {
-        return Ok(PushOutcome::Success);
-    }
-
-    // 检查失败原因
-    let stderr_lower = result.stderr.to_lowercase();
-    if stderr_lower.contains("rejected") || stderr_lower.contains("non-fast-forward") {
-        return Ok(PushOutcome::NonFastForward);
-    }
-
-    // 其他错误
-    Err(Error::Git {
-        args: vec!["push".to_string()],
-        code: result.code,
-        stderr: result.stderr,
-    })
+    let args = ["push", "--porcelain", "--recurse-submodules=check"];
+    let result = repo.git_checked_env(&args, &[("LC_ALL", "C")])?;
+    push_outcome(&args, result)
 }
 
 /// 流式推送:进度经 `on_progress` 上报,`cancel` 置位则中止。判定逻辑同 [`push`]。
@@ -87,23 +73,48 @@ pub(crate) fn push_streaming(
         return Ok(PushOutcome::NoUpstream);
     }
 
-    let mut args = vec!["push", "--progress", "--recurse-submodules=check"];
+    let mut args = vec![
+        "push",
+        "--porcelain",
+        "--progress",
+        "--recurse-submodules=check",
+    ];
     if force_with_lease {
         args.push("--force-with-lease");
     }
     let result = repo.git_streaming(&args, on_progress, cancel)?;
+    push_outcome(&args, result)
+}
+
+fn push_outcome(args: &[&str], result: crate::git::Output) -> Result<PushOutcome, Error> {
     if result.success {
         return Ok(PushOutcome::Success);
     }
 
-    let stderr_lower = result.stderr.to_lowercase();
-    if stderr_lower.contains("rejected") || stderr_lower.contains("non-fast-forward") {
+    // porcelain 在 stdout 按引用报告状态。远端策略拒绝、地址或诊断中的 rejected 都不应触发自动更新。
+    let failures: Vec<_> = result
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("!\t"))
+        .collect();
+    if !failures.is_empty()
+        && failures.iter().all(|line| {
+            matches!(
+                line.split('\t').nth(2),
+                Some(
+                    "[rejected] (fetch first)"
+                        | "[rejected] (non-fast-forward)"
+                        | "[rejected] (stale info)"
+                )
+            )
+        })
+    {
         return Ok(PushOutcome::NonFastForward);
     }
 
     Err(Error::Git {
         args: args.iter().map(|s| s.to_string()).collect(),
         code: result.code,
-        stderr: result.stderr,
+        stderr: format!("{}\n{}", result.stderr.trim_end(), failures.join("\n")),
     })
 }

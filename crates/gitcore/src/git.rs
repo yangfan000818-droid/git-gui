@@ -269,7 +269,15 @@ pub(crate) fn run_streaming(
     on_progress: &mut dyn FnMut(Progress),
     cancel: &CancelToken,
 ) -> Result<Output, Error> {
-    let mut child = git_command()
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut cmd = git_command();
+    // push --porcelain 的拒绝原因也会随 locale 翻译。
+    if args.first() == Some(&"push") {
+        cmd.env("LC_ALL", "C");
+    }
+    let mut child = cmd
         .args(args)
         .current_dir(workdir)
         .stdout(Stdio::piped())

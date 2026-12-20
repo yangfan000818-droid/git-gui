@@ -119,6 +119,9 @@ pub(crate) fn execute_update_streaming(
 
     phase(on_progress, "正在分析提交");
     let (behind, ahead) = ahead_behind(repo)?;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if behind == 0 {
         return Ok(UpdateOutcome::AlreadyUpToDate);
     }
@@ -126,10 +129,17 @@ pub(crate) fn execute_update_streaming(
     // ① 脏工作区保护:先 stash。
     let label = stash::autostash_label();
     phase(on_progress, "正在暂存工作区改动");
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let autostash = stash::autostash_push(repo, &label)?;
 
     // ② 整合:本地无领先提交则快进,否则按策略合并/变基。
     phase(on_progress, "正在整合");
+    // 还没启动整合，只需还原本次储藏，不能中止其他进程刚开始的整合。
+    if cancel.is_cancelled() {
+        return restore_after_failure(repo, autostash, Error::Cancelled);
+    }
     let integration = if ahead == 0 {
         fast_forward(repo)
     } else {
@@ -293,12 +303,16 @@ fn continue_sequencer(
     cmd: &str,
     autostash: Option<StashRef>,
 ) -> Result<Option<UpdateOutcome>, Error> {
+    // Git 2.54 每次提交后可能后台清理 rerere。它和下一步冲突争用 MERGE_RR.lock，
+    // 导致变基未写入 message / stopped-sha。仅在本次序列操作中推迟这项清理。
     let out = repo.git_checked_env(
         &[
             "-c",
             "rerere.enabled=true",
             "-c",
             "rerere.autoUpdate=true",
+            "-c",
+            "maintenance.rerere-gc.auto=0",
             "-c",
             "core.editor=true",
             cmd,
@@ -323,6 +337,8 @@ fn continue_sequencer(
                 "rerere.enabled=true",
                 "-c",
                 "rerere.autoUpdate=true",
+                "-c",
+                "maintenance.rerere-gc.auto=0",
                 "-c",
                 "core.editor=true",
                 cmd,
@@ -512,6 +528,14 @@ fn recover_or_strand(
         None => {}
     }
 
+    restore_after_failure(repo, autostash, cause)
+}
+
+fn restore_after_failure(
+    repo: &Repo,
+    autostash: Option<StashRef>,
+    cause: Error,
+) -> Result<UpdateOutcome, Error> {
     if let Some(stash) = autostash {
         match stash::autostash_pop(repo, &stash) {
             Ok(PopResult::Clean) => {}
@@ -814,6 +838,8 @@ fn rebase(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
         "-c",
         "rerere.autoUpdate=true",
         "-c",
+        "maintenance.rerere-gc.auto=0",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
     ];
@@ -852,6 +878,8 @@ fn rebase_onto(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<boo
         "rerere.enabled=true",
         "-c",
         "rerere.autoUpdate=true",
+        "-c",
+        "maintenance.rerere-gc.auto=0",
         "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",

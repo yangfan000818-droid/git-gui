@@ -991,6 +991,14 @@ async fn repo_push_preview(path: String) -> Result<gitcore::PushPreview, String>
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Clone, Serialize)]
+struct OperationProgress<'a> {
+    #[serde(rename = "opId")]
+    op_id: &'a str,
+    #[serde(flatten)]
+    progress: Progress,
+}
+
 /// 流式推送:进度经 "push-progress" 事件推送,取消走 CancelRegistry。
 /// `force_with_lease` 为真时安全强制推送(仅当远端未被他人推进时才覆盖)。
 #[tauri::command]
@@ -1003,12 +1011,18 @@ async fn repo_push_streaming(
 ) -> Result<gitcore::PushOutcome, String> {
     let cancel = CancelToken::default();
     state.insert(op_id.clone(), cancel.clone());
-
+    let progress_id = op_id.clone();
     let res =
         tauri::async_runtime::spawn_blocking(move || -> Result<gitcore::PushOutcome, String> {
             let repo = Repo::open(&path).map_err(|e| e.to_string())?;
             let mut on_progress = |p: Progress| {
-                let _ = app.emit("push-progress", p);
+                let _ = app.emit(
+                    "push-progress",
+                    OperationProgress {
+                        op_id: &progress_id,
+                        progress: p,
+                    },
+                );
             };
             repo.push_streaming(force_with_lease, &mut on_progress, &cancel)
                 .map_err(|e| e.to_string())
@@ -1034,11 +1048,18 @@ async fn execute_update(
 ) -> Result<UpdateOutcome, String> {
     let cancel = CancelToken::default();
     state.insert(op_id.clone(), cancel.clone());
+    let progress_id = op_id.clone();
 
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<UpdateOutcome, String> {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let mut on_progress = |p: Progress| {
-            let _ = app.emit("update-progress", p);
+            let _ = app.emit(
+                "update-progress",
+                OperationProgress {
+                    op_id: &progress_id,
+                    progress: p,
+                },
+            );
         };
         repo.execute_update_streaming(&options, &mut on_progress, &cancel)
             .map_err(|e| e.to_string())

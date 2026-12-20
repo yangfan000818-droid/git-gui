@@ -1046,6 +1046,7 @@
     title: string,
     includeMain = false,
   ) {
+    if (operating || showUpdate) return;
     updateSubmodules = targets.filter(
       (repo) => repo.subStatus !== "Unavailable",
     );
@@ -1069,6 +1070,7 @@
   // 统一更新入口:读 silent_update 设置,开启则后台静默执行,否则弹 UpdateView。
   // updateSubmodules / updateTitle / updateSubsOnly 已由调用方设置好。
   async function triggerUpdate(targetPath: string) {
+    operating = true;
     try {
       const s = await invoke<{ silent_update: boolean }>("get_settings");
       if (s.silent_update) {
@@ -1083,6 +1085,7 @@
     } catch {
       // 读设置失败:退回到弹窗模式
     }
+    operating = false;
     showUpdate = true;
   }
 
@@ -1301,8 +1304,18 @@
   // 全部推送:遍历主仓库 + 各子仓库,各自 push,逐个汇总(无 upstream / 失败不中断)。
   // 被拒于"远端领先"的仓收集成队列,批量推送结束后逐个「更新后推送」。
   async function doPushAll() {
-    if (repos.length === 0) return;
+    if (operating || showUpdate || repos.length === 0) return;
     operating = true;
+    try {
+      await pushAllRepos();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      operating = false;
+    }
+  }
+
+  async function pushAllRepos() {
     error = "";
     // 预读静默设置:静默模式下 NonFastForward 仓由后台更新+推送,
     // 不生成"远端领先"中间行,顶部提示改由 toast 汇总最终结果。
@@ -1330,7 +1343,6 @@
       }
     }
     await refresh();
-    operating = false;
     if (rejected.length === 0) {
       // 无远端领先:底部 toast 显示推送结果(失败→error,成功→success)。
       const failed = lines.some((l) => l.includes("失败"));
@@ -1344,12 +1356,7 @@
 
     if (silent) {
       // 静默模式:中间结果不单独展示,由 toast 汇总更新后推送的完整结果。
-      operating = true;
-      try {
-        await silentUpdateThenPushBatch(rejected, lines);
-      } finally {
-        operating = false;
-      }
+      await silentUpdateThenPushBatch(rejected, lines);
       return;
     }
 
@@ -1454,11 +1461,14 @@
         openUpdateThenPush(repo);
         return null;
       }
+      if (typeof outcome === "object" && "SubmoduleSyncFailed" in outcome)
+        return `子仓库同步失败，已停止推送：${outcome.SubmoduleSyncFailed.error}`;
       // 更新成功 → 推送。
       const r = await invoke<PushOutcome>("repo_push", { path: repo.path });
       if (r === "Success") return "更新后推送成功";
-      if (r === "NoUpstream") return "更新成功,但无 upstream 未推送";
-      return "更新成功,但推送时远端再次领先";
+      if (r === "NoUpstream")
+        return "更新成功，推送失败，当前分支没有 upstream";
+      return "更新成功，推送失败，远端再次领先";
     } catch (e) {
       return `失败:${String(e)}`;
     }

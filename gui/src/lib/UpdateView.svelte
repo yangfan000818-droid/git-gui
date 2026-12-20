@@ -21,6 +21,7 @@
     ignore_whitespace: boolean;
   }
   interface Progress {
+    opId: string;
     phase: string;
     percent: number | null;
     raw: string;
@@ -130,6 +131,8 @@
   let phase = $state<Phase>("executing");
 
   let error = $state("");
+  let destroyed = false;
+  let finishing = $state(false);
   let cancelled = $state(false);
   let outcome = $state<UpdateOutcome | null>(null);
   let opId = $state("");
@@ -201,6 +204,7 @@
 
   // ── 一键入口:子仓模式逐个更新子仓,否则直接执行主仓更新(内部已含 fetch) ──
   async function startUpdate() {
+    if (destroyed || cancelled) return;
     if (subsOnly) {
       await proceedToSubmodules();
     } else {
@@ -212,38 +216,50 @@
   async function doExecute() {
     phase = "executing";
     error = "";
-    cancelled = false;
     outcome = null;
     progress = null;
-    opId = crypto.randomUUID();
 
     // 注册进度事件监听
     try {
       unlisten = await listen<Progress>("update-progress", (event) => {
-        progress = event.payload;
+        if (event.payload.opId === opId) progress = event.payload;
       });
     } catch {
       // 监听失败不阻塞(事件通道问题不应阻止更新)
     }
 
     try {
+      if (destroyed || cancelled) return;
+      opId = crypto.randomUUID();
       const result = await invoke<UpdateOutcome>("execute_update", {
         path,
         opId,
         options: buildOptions(),
       });
-      await handleMainOutcome(result);
-    } catch (e) {
-      if (cancelled) {
-        // 取消是主动行为:直接关闭弹层,不停在 idle(避免"取消了还留个弹窗")。
-        cancelled = false;
-        cleanup();
+      if (destroyed) return;
+      if (
+        cancelled &&
+        (typeof result === "string" ||
+          "FastForwarded" in result ||
+          "Integrated" in result)
+      ) {
+        // 整合已结束才收到取消时，停止后续子仓更新和推送。
+        await onRefresh();
         onClose();
         return;
       }
+      await handleMainOutcome(result);
+    } catch (e) {
+      if (cancelled && String(e) === "操作已取消") {
+        // 取消是主动行为:直接关闭弹层,不停在 idle(避免"取消了还留个弹窗")。
+        onClose();
+        return;
+      }
+      cancelled = false;
       error = String(e);
       phase = "idle";
     } finally {
+      opId = "";
       cleanup();
     }
   }
@@ -253,6 +269,10 @@
   async function handleMainOutcome(o: UpdateOutcome) {
     outcome = o;
     const v = outcomeVariant(o);
+    if (v === "SubmoduleSyncFailed") {
+      phase = "outcome";
+      return;
+    }
     // 冲突 / stash 还原冲突:都交独立窗口解决(窗口按 conflict_state 自行决定走法)。
     if (v === "Conflicted" || v === "StashRestoreConflict") {
       conflictPath = path; // 主仓库
@@ -335,7 +355,7 @@
   async function onConflictDone(action: "resolved" | "aborted") {
     if (phase !== "conflict_waiting") return;
     error = "";
-    if (action === "aborted") {
+    if (action === "aborted" || cancelled) {
       if (resolvingSubIndex === null) {
         await onRefresh();
         reset();
@@ -386,14 +406,21 @@
 
   // ── 成功后刷新并关闭弹层 ──
   async function finishAndRefresh() {
-    // 「更新后推送」:整合成功后先推送,推送失败则停在 idle 显示错误、不关闭。
-    if (pushAfterSuccess && isSuccessOutcome() && !(await doPushAfter()))
-      return;
-    await onRefresh();
-    reset();
-    // 队列推送:成功完成走 onFinished(推进下一个);否则常规关闭。
-    if (onFinished) onFinished();
-    else onClose();
+    if (phase !== "outcome" || finishing || destroyed) return;
+    finishing = true;
+    clearAutoClose();
+    try {
+      if (pushAfterSuccess && isSuccessOutcome() && !(await doPushAfter()))
+        return;
+      await onRefresh();
+      if (destroyed) return;
+      const advance = !cancelled && isSuccessOutcome();
+      reset();
+      if (advance && onFinished) onFinished();
+      else onClose();
+    } finally {
+      finishing = false;
+    }
   }
 
   // 是否可以自动关闭：子仓无失败/警告,且(仅子仓模式)或(主仓成功类 outcome)。
@@ -447,6 +474,7 @@
     } catch {
       // 读设置失败用默认值(Merge / 忽略空白)
     }
+    if (destroyed || cancelled) return;
     // 冲突窗口解决/放弃后回传,续跑本视图的状态机。
     conflictDoneUnlisten = await listen<{
       path: string;
@@ -455,6 +483,10 @@
       if (e.payload.path !== conflictPath) return;
       void onConflictDone(e.payload.action);
     });
+    if (destroyed || cancelled) {
+      conflictDoneUnlisten();
+      return;
+    }
     // 仅子仓模式不动主仓库,跳过主仓库未完成整合的检测。
     if (!subsOnly) {
       try {
@@ -462,6 +494,7 @@
         const pending = await invoke<ConflictState>("repo_conflict_state", {
           path,
         });
+        if (destroyed || cancelled) return;
         if (hasPendingConflict(pending)) {
           conflictPath = path;
           resolvingSubIndex = null;
@@ -477,6 +510,7 @@
 
   let conflictDoneUnlisten: UnlistenFn | null = null;
   onDestroy(() => {
+    destroyed = true;
     cleanup();
     clearAutoClose();
     conflictDoneUnlisten?.();
@@ -484,9 +518,10 @@
 
   function cancelOp() {
     // executing 阶段:设标志让 doExecute catch 静默处理
-    if (phase === "executing") {
+    if (phase === "executing" && !cancelled) {
       cancelled = true;
       if (opId) invoke("cancel_op", { opId });
+      else onClose();
       return;
     }
   }
@@ -546,7 +581,9 @@
     <button
       class="btn-close"
       onclick={onClose}
-      disabled={phase === "executing" || phase === "submodules_updating"}
+      disabled={phase === "executing" ||
+        phase === "submodules_updating" ||
+        finishing}
       title="关闭"
     >
       ✕
@@ -579,7 +616,7 @@
       {/if}
       <button
         class="btn-primary"
-        onclick={startUpdate}
+        onclick={() => phase === "idle" && startUpdate()}
         title="按全局策略更新:fetch → 整合（autostash 兜底）;有冲突会停下逐个解决"
       >
         {error ? "重试" : "更新"}
@@ -612,7 +649,8 @@
       <button
         class="btn-danger"
         onclick={cancelOp}
-        title="取消正在进行的更新（fetch/整合）"
+        disabled={cancelled}
+        title="整合前可取消更新，整合开始后将停止后续操作"
       >
         取消
       </button>
@@ -713,6 +751,7 @@
       <button
         class="btn-primary"
         onclick={finishAndRefresh}
+        disabled={finishing}
         title="完成,刷新仓库状态"
       >
         完成

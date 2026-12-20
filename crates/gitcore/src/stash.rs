@@ -178,8 +178,21 @@ pub(crate) fn check_integration(repo: &Repo, stash: Option<&StashRef>) -> Result
 pub(crate) fn autostash_pop(repo: &Repo, stash: &StashRef) -> Result<PopResult, Error> {
     let entry = locate(repo, &stash.label)?
         .ok_or_else(|| Error::Precondition(format!("找不到 autostash: {}", stash.label)))?;
-    let applied = repo.git_checked_env(&["stash", "apply", &entry.oid], &[("LC_ALL", "C")])?;
-    if applied.success {
+    // 同一文件可能同时有暂存和未暂存版本。只还原工作树会在 drop 时丢掉暂存版本。
+    let env = &[("LC_ALL", "C")];
+    let mut applied = repo.git_checked_env(&["stash", "apply", "--index", &entry.oid], env)?;
+    // Git 在应用索引补丁前失败时才允许退回三路合并。其他失败可能已部分写入。
+    let index_failed = !applied.success
+        && applied
+            .stderr
+            .contains("conflicts in index. Try without --index.");
+    if index_failed {
+        applied = repo.git_checked_env(
+            &["-c", "stash.index=false", "stash", "apply", &entry.oid],
+            env,
+        )?;
+    }
+    if applied.success && !index_failed {
         if let Some(current) = locate(repo, &stash.label)? {
             if current.oid == entry.oid {
                 repo.git(&["stash", "drop", &current.reff])?;
@@ -188,25 +201,39 @@ pub(crate) fn autostash_pop(repo: &Repo, stash: &StashRef) -> Result<PopResult, 
         entry.forget(repo)?;
         return Ok(PopResult::Clean);
     }
+    // 例如文本冲突同时遇到未跟踪文件重名。解决索引冲突不足以恢复这些文件。
+    let mut warning = Vec::new();
+    if index_failed
+        || !repo
+            .git_checked(&[
+                "diff",
+                "--quiet",
+                &format!("{}^1", entry.oid),
+                &format!("{}^2", entry.oid),
+                "--",
+            ])?
+            .success
+    {
+        warning.push("未能完整还原暂存区，原暂存版本保留在 stash 的第二个父提交中。");
+    }
     let files = crate::conflict::conflicted_files(repo)?;
+    if files.is_empty()
+        || applied
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+    {
+        warning.push(applied.stderr.trim());
+    }
+    let warning = warning.join("\n");
     if files.is_empty() {
         entry.forget(repo)?;
         return Err(Error::Precondition(format!(
             "还原失败，改动已保留在 stash「{}」。{}",
             stash.label,
-            applied.stderr.trim()
+            warning.trim()
         )));
     }
-    // 例如文本冲突同时遇到未跟踪文件重名。解决索引冲突不足以恢复这些文件。
-    let warning = if applied
-        .stderr
-        .lines()
-        .any(|line| line.starts_with("error:") || line.starts_with("fatal:"))
-    {
-        applied.stderr.trim()
-    } else {
-        ""
-    };
     entry.record(repo, &format!("{RESTORING}{warning}"))?;
     Ok(PopResult::Conflict(files))
 }

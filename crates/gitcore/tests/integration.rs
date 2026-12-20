@@ -1677,6 +1677,44 @@ fn push_without_upstream_returns_no_upstream() {
 }
 
 #[test]
+fn update_restores_partial_staging_and_honors_cancellation_after_fetch() {
+    let (a, remote, b) = setup_divergent_no_conflict("partial-update");
+    let repo = Repo::open(&b).unwrap();
+    let head = git_out(&b, &["rev-parse", "HEAD"]);
+    write(&b, "f.txt", "staged");
+    git(&b, &["add", "f.txt"]);
+    write(&b, "f.txt", "working");
+    let check_local = || {
+        assert_eq!(git_out(&b, &["show", ":f.txt"]), "staged");
+        assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "working");
+        assert!(repo.stashes().unwrap().is_empty());
+    };
+    let opts = UpdateOptions::default();
+    for phase in ["正在分析提交", "正在暂存工作区改动", "正在整合"] {
+        let cancel = CancelToken::default();
+        let result = repo.execute_update_streaming(
+            &opts,
+            &mut |progress| {
+                if progress.phase == phase {
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(gitcore::Error::Cancelled)),
+            "{phase}: {result:?}"
+        );
+        assert_eq!(git_out(&b, &["rev-parse", "HEAD"]), head);
+        check_local();
+    }
+    repo.execute_update(&opts, &CancelToken::default()).unwrap();
+    assert_ne!(git_out(&b, &["rev-parse", "HEAD"]), head);
+    check_local();
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
 fn push_non_fast_forward_rejected() {
     let remote = bare_remote("pnff");
     let a = clone(&remote, "pnff-a");
@@ -1704,6 +1742,31 @@ fn push_non_fast_forward_rejected() {
         gitcore::PushOutcome::NonFastForward,
         "远端领先时 push 应被拒"
     );
+    let cancel = CancelToken::default();
+    assert_eq!(
+        repo.push_streaming(true, &mut |_| {}, &cancel).unwrap(),
+        gitcore::PushOutcome::NonFastForward
+    );
+    // 远端名称中的 rejected 不能触发自动整合。
+    git(
+        &b,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "./rejected-offline.git",
+        ],
+    );
+    for result in [
+        repo.push(),
+        repo.push_streaming(false, &mut |_| {}, &cancel),
+    ] {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("rejected-offline.git"));
+    }
 
     cleanup(&[&remote, &a, &b]);
 }
@@ -3211,6 +3274,29 @@ fn setup_stash_restore_conflict(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     // b 未提交改动:也改第 2 行(与远端冲突)。
     write(&b, "f.txt", "1\nLOCAL\n3\n");
     (a, remote, b)
+}
+
+#[test]
+fn stash_restore_conflict_preserves_unrestored_index() {
+    let (a, remote, b) = setup_stash_restore_conflict("staged-conflict");
+    git(&b, &["add", "f.txt"]);
+    write(&b, "f.txt", "1\nWORKING\n3\n");
+    let repo = Repo::open(&b).unwrap();
+    let outcome = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        UpdateOutcome::StashRestoreConflict { .. }
+    ));
+    let state = repo.conflict_state().unwrap();
+    assert!(state.restore_warning.is_some());
+    repo.resolve_take_side(Path::new("f.txt"), Side::Theirs)
+        .unwrap();
+    repo.finish_stash_restore(state.autostash).unwrap();
+    assert_eq!(git_out(&b, &["show", "stash^2:f.txt"]), "1\nLOCAL\n3");
+    assert_eq!(git_out(&b, &["show", ":f.txt"]), "1\nWORKING\n3");
+    cleanup(&[&a, &remote, &b]);
 }
 
 #[test]
