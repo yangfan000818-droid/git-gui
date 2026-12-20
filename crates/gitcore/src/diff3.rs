@@ -233,9 +233,7 @@ fn lcs_map(side: &[&str], base: &[&str]) -> Vec<Option<usize>> {
 
     // 剥离共同后缀(不与前缀重叠)。
     let mut suffix = 0usize;
-    while suffix < n - prefix
-        && suffix < m - prefix
-        && side[n - 1 - suffix] == base[m - 1 - suffix]
+    while suffix < n - prefix && suffix < m - prefix && side[n - 1 - suffix] == base[m - 1 - suffix]
     {
         map[m - 1 - suffix] = Some(n - 1 - suffix);
         suffix += 1;

@@ -81,7 +81,9 @@ pub(crate) fn with_repo_write_lock<T>(
     let repo_lock = {
         let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     };
     let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
     f()
@@ -109,11 +111,7 @@ fn is_index_lock_contention(stderr: &str) -> bool {
 }
 
 /// 执行 git 并返回原始字节;遇 index.lock 短暂竞争时按退避重试最多 4 次。
-fn exec_git_raw(
-    workdir: &Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-) -> Result<RawOutput, Error> {
+fn exec_git_raw(workdir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<RawOutput, Error> {
     const BACKOFF_MS: [u64; 4] = [50, 100, 200, 400];
     let mut attempt = 0usize;
     loop {

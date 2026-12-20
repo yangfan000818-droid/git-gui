@@ -3973,10 +3973,7 @@ fn single_sided_binary_conflict_classified_as_binary_and_not_swallowed() {
         repo.continue_update(None, false).unwrap(),
         UpdateOutcome::Resolved
     ));
-    assert_eq!(
-        std::fs::read(a.join("f.bin")).unwrap(),
-        b"theirs\0binary\n"
-    );
+    assert_eq!(std::fs::read(a.join("f.bin")).unwrap(), b"theirs\0binary\n");
     cleanup(&[&a]);
 }
 
@@ -4105,13 +4102,21 @@ fn symlink_conflict_broken_and_valid_not_swallowed() {
 
         git(&a, &["checkout", "-qb", "feature"]);
         std::fs::remove_file(a.join("link")).unwrap();
-        symlink(if create_target { "t2.txt" } else { "missing2" }, a.join("link")).unwrap();
+        symlink(
+            if create_target { "t2.txt" } else { "missing2" },
+            a.join("link"),
+        )
+        .unwrap();
         git(&a, &["add", "-A"]);
         git(&a, &["commit", "-qm", "theirs"]);
 
         git(&a, &["checkout", "-q", "main"]);
         std::fs::remove_file(a.join("link")).unwrap();
-        symlink(if create_target { "t1.txt" } else { "missing1" }, a.join("link")).unwrap();
+        symlink(
+            if create_target { "t1.txt" } else { "missing1" },
+            a.join("link"),
+        )
+        .unwrap();
         git(&a, &["add", "-A"]);
         git(&a, &["commit", "-qm", "ours"]);
 
@@ -4213,8 +4218,12 @@ fn concurrent_resolve_and_unresolve_do_not_fail_with_index_lock() {
         let t0 = std::thread::spawn(move || r0.resolve_take_side(Path::new("f0.txt"), Side::Ours));
         let t1 =
             std::thread::spawn(move || r1.resolve_take_side(Path::new("f1.txt"), Side::Theirs));
-        t0.join().unwrap().expect("并发 resolve f0 不应撞 index.lock");
-        t1.join().unwrap().expect("并发 resolve f1 不应撞 index.lock");
+        t0.join()
+            .unwrap()
+            .expect("并发 resolve f0 不应撞 index.lock");
+        t1.join()
+            .unwrap()
+            .expect("并发 resolve f1 不应撞 index.lock");
 
         let r2 = Repo::open(&a).unwrap();
         r2.unresolve_file(Path::new("f0.txt")).unwrap();
@@ -4363,7 +4372,10 @@ fn autostash_same_process_unique_labels_keep_unapplied_backups() {
 fn continue_update_returns_stash_restore_conflict_after_merge_conflict() {
     let base2 = init_repo("mt-stash2");
     let remote2 = bare_remote("mt-stash2-remote");
-    git(&base2, &["remote", "add", "origin", remote2.to_str().unwrap()]);
+    git(
+        &base2,
+        &["remote", "add", "origin", remote2.to_str().unwrap()],
+    );
     write(&base2, "f.txt", "a\nb\nc\n");
     write(&base2, "g.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
     commit_all(&base2, "init");

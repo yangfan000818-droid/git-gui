@@ -247,9 +247,7 @@ pub(crate) fn continue_update(
                 }
             }
             Some(Integration::Rebase) => {
-                if let Some(conflicted) =
-                    continue_sequencer(repo, "rebase", autostash.clone())?
-                {
+                if let Some(conflicted) = continue_sequencer(repo, "rebase", autostash.clone())? {
                     return Ok(Some(conflicted));
                 }
             }
@@ -261,9 +259,7 @@ pub(crate) fn continue_update(
                 }
             }
             Some(Integration::Revert) => {
-                if let Some(conflicted) =
-                    continue_sequencer(repo, "revert", autostash.clone())?
-                {
+                if let Some(conflicted) = continue_sequencer(repo, "revert", autostash.clone())? {
                     return Ok(Some(conflicted));
                 }
             }
@@ -328,9 +324,7 @@ fn continue_sequencer(
         return Ok(Some(UpdateOutcome::Conflicted { files, autostash }));
     }
     // 仍在进行中且暂存区相对 HEAD 无净变更 = 冲突解决为空提交,尝试 --skip 收尾/推进。
-    if in_progress(repo)?.is_some()
-        && repo.git_checked(&["diff", "--cached", "--quiet"])?.success
-    {
+    if in_progress(repo)?.is_some() && repo.git_checked(&["diff", "--cached", "--quiet"])?.success {
         let skip = repo.git_checked_env(
             &[
                 "-c",

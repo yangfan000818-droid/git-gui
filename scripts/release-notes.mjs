@@ -15,12 +15,21 @@ const git = (...args) =>
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 
-// 上一个 tag;首个 tag 没有前驱时取全部历史。
+// 正式版可能打在另一个分支的合并提交上,按版本号找上一个正式版。
+const stableTags = git("tag", "--list", "v*", "--sort=-version:refname")
+  .split("\n")
+  .filter((name) => /^v\d+\.\d+\.\d+$/.test(name));
+const index = stableTags.indexOf(tag);
 let prevTag = "";
-try {
-  prevTag = git("describe", "--tags", "--abbrev=0", `${tag}^`);
-} catch {
-  prevTag = "";
+if (index !== -1) {
+  prevTag = stableTags[index + 1] ?? "";
+} else {
+  // 非正式标签和本地预览仍按提交历史查找。
+  try {
+    prevTag = git("describe", "--tags", "--abbrev=0", `${tag}^`);
+  } catch {
+    prevTag = "";
+  }
 }
 const range = prevTag ? `${prevTag}..${tag}` : tag;
 
@@ -29,7 +38,7 @@ const SECTIONS = [
   ["fix", "修复"],
   ["perf", "性能"],
 ];
-const groups = Object.fromEntries(SECTIONS.map(([type]) => [type, []]));
+const groups = Object.fromEntries(SECTIONS.map(([type]) => [type, new Map()]));
 
 // %x1f 分隔 hash 与标题;--no-merges 去掉 PR 合并提交本身。
 const log = git("log", "--no-merges", "--format=%h%x1f%s", range);
@@ -38,13 +47,18 @@ for (const line of log ? log.split("\n") : []) {
   const m = subject.match(/^(\w+)(?:\(([^)]+)\))?!?:\s*(.+)$/);
   if (!m || !groups[m[1]]) continue;
   const [, type, scope, desc] = m;
-  groups[type].push(`- ${scope ? `**${scope}**: ` : ""}${desc} (${hash})`);
+  const title = `${scope ? `**${scope}**: ` : ""}${desc}`;
+  const group = groups[type];
+  if (!group.has(title)) group.set(title, []);
+  group.get(title).push(hash);
 }
 
 const parts = [];
 for (const [type, title] of SECTIONS) {
-  if (groups[type].length)
-    parts.push(`### ${title}\n\n${groups[type].join("\n")}`);
+  const entries = Array.from(groups[type], ([text, hashes]) =>
+    `- ${text} (${hashes.join(", ")})`,
+  );
+  if (entries.length) parts.push(`### ${title}\n\n${entries.join("\n")}`);
 }
 if (!parts.length) parts.push("本次发布无功能或修复类变更。");
 

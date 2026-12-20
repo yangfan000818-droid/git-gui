@@ -1241,11 +1241,7 @@ async fn open_conflict_window(
 
 /// 冲突窗口确认切换上下文后同步托管状态,避免取消确认时提前改写。
 #[tauri::command]
-fn sync_conflict_context(
-    state: State<ConflictCtx>,
-    path: String,
-    initial_file: Option<String>,
-) {
+fn sync_conflict_context(state: State<ConflictCtx>, path: String, initial_file: Option<String>) {
     *state.current.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(ConflictContext { path, initial_file });
 }
@@ -1253,7 +1249,11 @@ fn sync_conflict_context(
 /// 冲突窗口取自身上下文(仓库路径 + 初始定位文件)。
 #[tauri::command]
 fn get_conflict_context(state: State<ConflictCtx>) -> Option<ConflictContext> {
-    state.current.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    state
+        .current
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// 整文件对齐三路 diff,供 WebStorm 式三栏合并编辑器渲染。

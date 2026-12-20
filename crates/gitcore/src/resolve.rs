@@ -223,9 +223,12 @@ pub fn rebuild(segments: &[Segment], choices: &[Choice]) -> String {
 /// 读取一个冲突文件并解析成片段。
 pub(crate) fn read_conflict(repo: &Repo, path: &Path) -> Result<Vec<Segment>, Error> {
     let abs = repo.workdir().join(path);
-    let meta = abs
-        .symlink_metadata()
-        .map_err(|_| Error::Precondition(format!("冲突文件「{}」不在工作区中，无法按文本解析", path.display())))?;
+    let meta = abs.symlink_metadata().map_err(|_| {
+        Error::Precondition(format!(
+            "冲突文件「{}」不在工作区中，无法按文本解析",
+            path.display()
+        ))
+    })?;
     let ft = meta.file_type();
     if ft.is_dir() {
         return Err(Error::Precondition(format!(
@@ -246,7 +249,9 @@ pub(crate) fn read_conflict(repo: &Repo, path: &Path) -> Result<Vec<Segment>, Er
         ));
     }
     let text = String::from_utf8(bytes).map_err(|_| {
-        Error::Precondition("文件含非 UTF-8 编码，无法按文本解析冲突，请使用「接受您的/他们的」".into())
+        Error::Precondition(
+            "文件含非 UTF-8 编码，无法按文本解析冲突，请使用「接受您的/他们的」".into(),
+        )
     })?;
     Ok(refine_segments(parse_conflicts(&text)))
 }
