@@ -414,6 +414,14 @@ html body[data-theme="transparent"] .command-deck .root-picker {
   text-transform: uppercase;
   white-space: nowrap;
 }
+html body[data-theme="transparent"] .command-deck .tab-branch-btn {
+  margin-left: 4px;
+  padding: 3px 6px;
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .command-deck .tab-branch-btn .repo-branch {
+  max-width: 110px;
+}
 html body[data-theme="transparent"] .command-deck .root-picker select {
   max-width: 150px;
   min-width: 0;
@@ -457,6 +465,17 @@ html body[data-theme="transparent"] .command-deck .root-picker select {
   html body[data-theme="transparent"] .command-deck .root-picker select {
     max-width: 100px;
     padding: 2px 4px;
+    font-size: 10px;
+  }
+  html body[data-theme="transparent"] .command-deck .tab-branch-btn {
+    margin-left: 2px;
+    padding: 2px 5px;
+  }
+  html body[data-theme="transparent"]
+    .command-deck
+    .tab-branch-btn
+    .repo-branch {
+    max-width: 76px;
     font-size: 10px;
   }
 }
@@ -634,6 +653,31 @@ html body[data-theme="transparent"] .split-handle:focus-visible::after,
 html body[data-theme="transparent"].split-resizing .split-handle::after {
   background: var(--cyber-cyan);
   box-shadow: var(--cyber-glow-sm);
+}
+/* 居中可见抓手纹路 */
+html body[data-theme="transparent"] .split-grip {
+  width: 3px;
+  height: 34px;
+  opacity: 0.78;
+  background: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--cyber-cyan) 78%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+  box-shadow: var(--cyber-glow-sm);
+}
+html body[data-theme="transparent"] .split-handle:hover .split-grip,
+html body[data-theme="transparent"] .split-handle:focus-visible .split-grip,
+html body[data-theme="transparent"].split-resizing .split-grip {
+  opacity: 1;
+  box-shadow: var(--cyber-glow-lg);
+}
+/* 未选中提交铺满面板时去掉多余右边框 */
+html body[data-theme="transparent"] .commit-list.expanded {
+  border-right: none;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 14%, transparent),
+    0 10px 30px rgba(0, 0, 0, 0.26);
 }
 
 /* 提交控制台 */
@@ -1529,6 +1573,60 @@ html body[data-theme="transparent"] .repo-chip {
 html body[data-theme="transparent"] .repo-chip.repo-main {
   background: color-mix(in srgb, var(--cyber-cyan) 16%, transparent);
   color: var(--cyber-cyan);
+}
+/* 横向滚动时粘性拓扑图加不透明深色底衬 + 右侧微投影，防止信息列文字透穿 */
+html body[data-theme="transparent"] .graph-svg {
+  background: transparent;
+}
+html body[data-theme="transparent"] .log-scroll.scrolled-x .graph-svg {
+  background: rgba(5, 12, 26, 0.92);
+  box-shadow:
+    4px 0 14px rgba(0, 0, 0, 0.45),
+    1px 0 0 color-mix(in srgb, var(--cyber-cyan) 24%, transparent);
+}
+/* 悬浮预览卡片与右键菜单：赛博透明风格 */
+html body[data-theme="transparent"] .commit-popover,
+html body[data-theme="transparent"] .commit-ctx-menu {
+  background: rgba(5, 12, 26, 0.94);
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 46%, transparent);
+  border-radius: 0;
+  color: #d4e8fb;
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.5),
+    var(--cyber-glow-sm);
+  font-family: var(--cyber-font);
+}
+html body[data-theme="transparent"] .commit-popover {
+  background-image: var(--cyber-scanline);
+}
+html body[data-theme="transparent"] .commit-popover .ref-badge,
+html body[data-theme="transparent"] .log-row .ref-badge,
+html body[data-theme="transparent"] .merged-row .ref-badge {
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-item {
+  border-radius: 0;
+  color: #d4e8fb;
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cyber-cyan) 14%, transparent);
+  color: var(--cyber-cyan);
+  text-shadow: var(--cyber-text-glow);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-reset {
+  color: var(--cyber-amber);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-tag {
+  color: var(--cyber-green);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-focus {
+  color: var(--cyber-cyan);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-sep {
+  background: color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+}
+html body[data-theme="transparent"] .commit-popover .pop-merge {
+  border-radius: 0;
 }
 
 html body[data-theme="transparent"] .line-added {
