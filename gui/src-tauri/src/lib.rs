@@ -1765,10 +1765,11 @@ async fn repo_merge_branch(
     path: String,
     branch: String,
     options: UpdateOptions,
+    no_ff: Option<bool>,
 ) -> Result<UpdateOutcome, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.merge_branch(&branch, &options)
+        repo.merge_branch_with_mode(&branch, &options, no_ff.unwrap_or(false))
             .map_err(|e| e.to_string())
     })
     .await

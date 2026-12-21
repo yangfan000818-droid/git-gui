@@ -1,3 +1,4 @@
+use crate::topology::{parse_decorations, CommitRef};
 use crate::{Error, Repo, RepoConfig};
 
 /// 一条提交记录。
@@ -197,6 +198,10 @@ pub struct MergedLogEntry {
     pub repo_label: String,
     /// 该提交所属仓库的绝对路径,供前端对该提交执行操作时定位到正确的仓库。
     pub repo_path: String,
+    /// 指向本提交的分支 / 标签 / HEAD 引用。
+    pub refs: Vec<CommitRef>,
+    /// 是否为合并提交(父提交数 > 1)。
+    pub is_merge: bool,
 }
 
 /// 合并视图的一页:增量窗口 + 拼接锚点(见 `split_window`)。
@@ -209,16 +214,21 @@ pub struct MergedLog {
     pub entries: Vec<MergedLogEntry>,
     /// 第 skip-1 条的 full_sha;skip=0 时为 None。
     pub anchor: Option<String>,
+    /// 第 skip-1 条所属仓库的绝对路径(与多仓拓扑图的同名锚点语义一致)。
+    pub anchor_repo_path: Option<String>,
 }
+
+type TimedLogEntry = (i64, LogEntry, Vec<CommitRef>, bool);
 
 /// 与 `log` 相同,但额外解析 author unix 时间戳(`%at`),用于跨仓库合并时按时间排序。
 /// 时间戳仅用于排序,不进入 `LogEntry`(避免改动其它构造点)。
 /// 取数量为 skip+max_count:归并/切片发生在调用方,这里要把窗口前的前缀一并取回。
-fn log_with_ts(repo: &Repo, opts: &LogOptions) -> Result<Vec<(i64, LogEntry)>, Error> {
+fn log_with_ts(repo: &Repo, opts: &LogOptions) -> Result<Vec<TimedLogEntry>, Error> {
     let max_count_str = format!("-{}", opts.skip + opts.max_count);
     let mut args = vec![
         "log",
-        "--pretty=format:%H%x00%h%x00%s%x00%an%x00%ai%x00%at",
+        "--decorate=full",
+        "--pretty=format:%H%x00%P%x00%h%x00%s%x00%an%x00%ai%x00%at%x00%D",
         &max_count_str,
     ];
 
@@ -244,19 +254,22 @@ fn log_with_ts(repo: &Repo, opts: &LogOptions) -> Result<Vec<(i64, LogEntry)>, E
         .lines()
         .filter_map(|line| {
             let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() != 6 {
+            if parts.len() != 8 {
                 return None;
             }
-            let ts = parts[5].parse::<i64>().unwrap_or(0);
+            let ts = parts[6].parse::<i64>().unwrap_or(0);
+            let is_merge = parts[1].split_whitespace().count() > 1;
             Some((
                 ts,
                 LogEntry {
                     full_sha: parts[0].to_string(),
-                    sha: parts[1].to_string(),
-                    message: parts[2].to_string(),
-                    author: parts[3].to_string(),
-                    date: parts[4].to_string(),
+                    sha: parts[2].to_string(),
+                    message: parts[3].to_string(),
+                    author: parts[4].to_string(),
+                    date: parts[5].to_string(),
                 },
+                parse_decorations(parts[7]),
+                is_merge,
             ))
         })
         .collect();
@@ -364,7 +377,7 @@ pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, E
     for (index, entries) in results.data {
         let root = &roots[index];
         visible_roots.push(root_meta(root, index));
-        for (ts, entry) in entries {
+        for (ts, entry, refs, is_merge) in entries {
             rows.push((
                 ts,
                 MergedLogEntry {
@@ -372,6 +385,8 @@ pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, E
                     entry,
                     repo_label: root.name.clone(),
                     repo_path: root.path.to_string_lossy().into_owned(),
+                    refs,
+                    is_merge,
                 },
             ));
         }
@@ -380,10 +395,16 @@ pub fn log_roots(roots: &[RepoConfig], opts: &LogOptions) -> Result<MergedLog, E
     // 时间降序(newest first),与单仓 log 一致。
     rows.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
     let all: Vec<MergedLogEntry> = rows.into_iter().map(|(_, e)| e).collect();
+    let anchor_repo_path = opts
+        .skip
+        .checked_sub(1)
+        .and_then(|i| all.get(i))
+        .map(|e| e.repo_path.clone());
     let (entries, anchor) = split_window(all, opts.skip, opts.max_count, |e| &e.entry.full_sha);
     Ok(MergedLog {
         entries,
         anchor,
+        anchor_repo_path,
         roots: visible_roots,
         warnings: results.warnings,
     })
@@ -413,7 +434,8 @@ fn topo_log_raw(repo: &Repo, opts: &LogOptions) -> Result<String, Error> {
     let mut args = vec![
         "log",
         "--date-order",
-        "--pretty=format:%H%x00%P%x00%h%x00%s%x00%an%x00%ar%x00%at",
+        "--decorate=full",
+        "--pretty=format:%H%x00%P%x00%h%x00%s%x00%an%x00%ar%x00%at%x00%D",
         &max_count_str,
     ];
 

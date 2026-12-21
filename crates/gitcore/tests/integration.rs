@@ -4493,3 +4493,252 @@ fn resolve_file_creates_missing_parent_dirs() {
     ));
     cleanup(&[&a]);
 }
+
+// ========== 拓扑图引用装饰 / 合并提交标记 / 分支合并精确结果 ==========
+
+#[test]
+fn log_topology_exposes_refs_and_is_merge() {
+    let dir = init_repo("topo-refs");
+    write(&dir, "a.txt", "base");
+    commit_all(&dir, "base");
+    git(&dir, &["tag", "v1"]);
+
+    git(&dir, &["checkout", "-qb", "feat/x"]);
+    write(&dir, "b.txt", "feature");
+    commit_all(&dir, "feat1");
+
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, "c.txt", "main");
+    commit_all(&dir, "main1");
+    git(&dir, &["merge", "--no-ff", "feat/x", "-m", "merge feat"]);
+    git(&dir, &["tag", "v2"]);
+    git(&dir, &["branch", "alias"]);
+
+    let repo = Repo::open(&dir).unwrap();
+    let log = repo
+        .log_topology(&gitcore::LogOptions {
+            max_count: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let by_msg = |msg: &str| {
+        log.commits
+            .iter()
+            .find(|c| c.entry.message == msg)
+            .unwrap_or_else(|| panic!("缺少提交 {msg}"))
+    };
+    let merge = by_msg("merge feat");
+    assert!(merge.is_merge, "合并提交应标记 is_merge");
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "main".into(),
+        kind: gitcore::CommitRefKind::Head,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "alias".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "v2".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    let feat = by_msg("feat1");
+    assert!(!feat.is_merge);
+    assert!(feat.refs.contains(&gitcore::CommitRef {
+        name: "feat/x".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+
+    let base = by_msg("base");
+    assert!(!base.is_merge);
+    assert!(base.refs.contains(&gitcore::CommitRef {
+        name: "v1".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn log_merged_exposes_anchor_repo_path_refs_and_is_merge() {
+    let main = init_repo("merged-refs-main");
+    write(&main, "a.txt", "base");
+    commit_all(&main, "base");
+    git(&main, &["tag", "v1"]);
+
+    git(&main, &["checkout", "-qb", "feature"]);
+    write(&main, "b.txt", "feature");
+    commit_all(&main, "feature");
+    git(&main, &["checkout", "-q", "main"]);
+    write(&main, "c.txt", "main");
+    commit_all(&main, "main1");
+    git(
+        &main,
+        &["merge", "--no-ff", "feature", "-m", "merge feature"],
+    );
+    git(&main, &["tag", "v2"]);
+    git(&main, &["branch", "alias"]);
+
+    let sub = init_repo("merged-refs-sub");
+    write(&sub, "s.txt", "sub");
+    commit_all(&sub, "sub1");
+    let sub_url = sub.to_string_lossy().to_string();
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_url,
+            "sub",
+        ],
+    );
+    commit_all(&main, "add sub");
+
+    let repo = Repo::open(&main).unwrap();
+    let full = repo
+        .log_merged(&gitcore::LogOptions {
+            max_count: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(full.anchor_repo_path.is_none(), "首页无 anchor_repo_path");
+    assert!(full.entries.len() > 1);
+    let merge = full
+        .entries
+        .iter()
+        .find(|e| e.entry.message == "merge feature")
+        .unwrap();
+    assert!(merge.is_merge);
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "alias".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "v2".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    let page = repo
+        .log_merged(&gitcore::LogOptions {
+            max_count: 100,
+            skip: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page.anchor_repo_path.as_deref(),
+        Some(full.entries[0].repo_path.as_str())
+    );
+
+    cleanup(&[&main, &sub]);
+}
+
+#[test]
+fn merge_branch_with_mode_reports_exact_outcomes() {
+    // AlreadyUpToDate:脏工作区也应恢复改动且不残留 stash。
+    let a = init_repo("mb-mode-utd");
+    write(&a, "a.txt", "base");
+    commit_all(&a, "base");
+    git(&a, &["checkout", "-qb", "feature"]);
+    let repo = Repo::open(&a).unwrap();
+    write(&a, "a.txt", "dirty");
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(out, UpdateOutcome::AlreadyUpToDate),
+        "实际 {out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(a.join("a.txt")).unwrap(), "dirty");
+    assert!(repo.stashes().unwrap().is_empty(), "不应残留 autostash");
+    cleanup(&[&a]);
+
+    // FastForwarded:线性领先直接快进。
+    let b = init_repo("mb-mode-ff");
+    write(&b, "a.txt", "base");
+    commit_all(&b, "base");
+    git(&b, &["checkout", "-qb", "feature"]);
+    write(&b, "b.txt", "feature");
+    commit_all(&b, "feature");
+    git(&b, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&b).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(out, UpdateOutcome::FastForwarded { commits: 1 }),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        head_sha(&b),
+        git_out(&b, &["rev-parse", "refs/heads/feature"])
+    );
+    cleanup(&[&b]);
+
+    // Integrated:分叉历史产生合并提交。
+    let c = init_repo("mb-mode-merge");
+    write(&c, "a.txt", "base");
+    commit_all(&c, "base");
+    git(&c, &["checkout", "-qb", "feature"]);
+    write(&c, "b.txt", "feature");
+    commit_all(&c, "feature");
+    git(&c, &["checkout", "-q", "main"]);
+    write(&c, "c.txt", "main");
+    commit_all(&c, "main");
+    let repo = Repo::open(&c).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            UpdateOutcome::Integrated {
+                commits: 2,
+                strategy: IntegrationStrategy::Merge,
+            }
+        ),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        git_out(&c, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        3,
+        "合并提交应有两个 parent"
+    );
+    cleanup(&[&c]);
+
+    // no_ff=true:本可快进也强制生成合并提交(两个 parent)。
+    let d = init_repo("mb-mode-noff");
+    write(&d, "a.txt", "base");
+    commit_all(&d, "base");
+    git(&d, &["checkout", "-qb", "feature"]);
+    write(&d, "b.txt", "feature");
+    commit_all(&d, "feature");
+    git(&d, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&d).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), true)
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            UpdateOutcome::Integrated {
+                commits: 2,
+                strategy: IntegrationStrategy::Merge,
+            }
+        ),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        git_out(&d, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        3,
+        "no_ff 应强制生成两个 parent 的合并提交"
+    );
+    cleanup(&[&d]);
+}

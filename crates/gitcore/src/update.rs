@@ -878,7 +878,12 @@ fn rebase(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
 
 // ── 分支间合并/变基(对标 WebStorm "Merge into current" / "Rebase current onto") ──
 
-fn merge_into(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<bool, Error> {
+fn merge_into(
+    repo: &Repo,
+    branch: &str,
+    ignore_whitespace: bool,
+    no_ff: bool,
+) -> Result<bool, Error> {
     let mut args = vec![
         "-c",
         "rerere.enabled=true",
@@ -889,6 +894,9 @@ fn merge_into(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<bool
         "merge",
         "--no-edit",
     ];
+    if no_ff {
+        args.push("--no-ff");
+    }
     if ignore_whitespace {
         args.push("-Xignore-space-change");
     }
@@ -924,9 +932,19 @@ pub(crate) fn merge_branch(
     branch: &str,
     opts: &UpdateOptions,
 ) -> Result<UpdateOutcome, Error> {
+    merge_branch_with_mode(repo, branch, opts, false)
+}
+
+/// 同 [`merge_branch`],但可指定 `no_ff=true` 在可快进时仍生成合并提交。
+pub(crate) fn merge_branch_with_mode(
+    repo: &Repo,
+    branch: &str,
+    opts: &UpdateOptions,
+    no_ff: bool,
+) -> Result<UpdateOutcome, Error> {
     preflight(repo)?;
     let autostash = autostash_snapshot(repo)?;
-    integrate_branch(repo, branch, opts, autostash, false)
+    integrate_branch(repo, branch, opts, autostash, false, no_ff)
 }
 
 /// 把当前分支变基到另一个分支上(对标 WebStorm "Rebase current onto")。
@@ -937,7 +955,7 @@ pub(crate) fn rebase_branch(
 ) -> Result<UpdateOutcome, Error> {
     preflight(repo)?;
     let autostash = autostash_snapshot(repo)?;
-    integrate_branch(repo, branch, opts, autostash, true)
+    integrate_branch(repo, branch, opts, autostash, true, false)
 }
 
 fn autostash_snapshot(repo: &Repo) -> Result<Option<StashRef>, Error> {
@@ -950,17 +968,55 @@ fn autostash_snapshot(repo: &Repo) -> Result<Option<StashRef>, Error> {
     }
 }
 
+fn restore_branch_autostash(
+    repo: &Repo,
+    autostash: Option<StashRef>,
+) -> Result<Option<UpdateOutcome>, Error> {
+    if let Some(stash) = autostash {
+        if let PopResult::Conflict(files) = stash::autostash_pop(repo, &stash)? {
+            return Ok(Some(UpdateOutcome::StashRestoreConflict { files }));
+        }
+    }
+    Ok(None)
+}
+
 fn integrate_branch(
     repo: &Repo,
     branch: &str,
     opts: &UpdateOptions,
     autostash: Option<StashRef>,
     rebase: bool,
+    no_ff: bool,
 ) -> Result<UpdateOutcome, Error> {
+    let before_head = match repo.git(&["rev-parse", "HEAD"]) {
+        Ok(out) => out.trim().to_string(),
+        Err(cause) => return restore_after_failure(repo, autostash, cause),
+    };
+    let mut branch_tip: Option<String> = None;
+    // 合并模式且未强制 --no-ff 时,分支已是 HEAD 的祖先 → 无需整合。
+    if !rebase && !no_ff {
+        let ancestor = match repo.git_checked(&["merge-base", "--is-ancestor", branch, "HEAD"]) {
+            Ok(out) => out,
+            Err(cause) => return restore_after_failure(repo, autostash, cause),
+        };
+        if ancestor.success {
+            if let Some(outcome) = restore_branch_autostash(repo, autostash)? {
+                return Ok(outcome);
+            }
+            return Ok(UpdateOutcome::AlreadyUpToDate);
+        }
+        // 记录目标分支 tip,避免快进到合并提交 tip 时按父提交数误判为 Integrated。
+        branch_tip = repo
+            .git_checked(&["rev-parse", "--verify", branch])
+            .ok()
+            .filter(|o| o.success)
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
     let integration = if rebase {
         rebase_onto(repo, branch, opts.ignore_whitespace)
     } else {
-        merge_into(repo, branch, opts.ignore_whitespace)
+        merge_into(repo, branch, opts.ignore_whitespace, no_ff)
     };
     let conflicted = match integration {
         Ok(conflicted) => conflicted,
@@ -974,12 +1030,39 @@ fn integrate_branch(
         }
         return Ok(UpdateOutcome::Conflicted { files, autostash });
     }
-    if let Some(stash) = autostash {
-        if let PopResult::Conflict(files) = stash::autostash_pop(repo, &stash)? {
-            return Ok(UpdateOutcome::StashRestoreConflict { files });
-        }
+    // autostash 还原冲突优先返回。
+    if let Some(outcome) = restore_branch_autostash(repo, autostash)? {
+        return Ok(outcome);
     }
-    Ok(UpdateOutcome::Resolved)
+    let after_head = repo.git(&["rev-parse", "HEAD"])?.trim().to_string();
+    if after_head == before_head {
+        return Ok(UpdateOutcome::AlreadyUpToDate);
+    }
+    let count_text = repo.git(&[
+        "rev-list",
+        "--count",
+        &format!("{before_head}..{after_head}"),
+    ])?;
+    let commits: u32 = count_text.trim().parse().unwrap_or(0);
+    if rebase {
+        return Ok(UpdateOutcome::Integrated {
+            commits,
+            strategy: IntegrationStrategy::Rebase,
+        });
+    }
+    if branch_tip.as_deref() == Some(after_head.as_str()) {
+        return Ok(UpdateOutcome::FastForwarded { commits });
+    }
+    let parents = repo.git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
+    // 输出首列为 commit 自身,后续为父提交;父数 >= 2 即合并提交。
+    if parents.split_whitespace().count() > 2 {
+        Ok(UpdateOutcome::Integrated {
+            commits,
+            strategy: IntegrationStrategy::Merge,
+        })
+    } else {
+        Ok(UpdateOutcome::FastForwarded { commits })
+    }
 }
 
 // 整合命令收尾:成功=false,有冲突文件(或 rerere.autoUpdate 已自动暂存)=true,否则视为真失败=Err。

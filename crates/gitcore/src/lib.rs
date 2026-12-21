@@ -63,7 +63,10 @@ pub use stash::{PopResult, StashEntry, StashRef};
 pub use status::{FileState, FileStatus, RepoStatus};
 pub use submodule::{Submodule, SubmoduleStatus};
 pub use tags::TagInfo;
-pub use topology::{GraphCommit, GraphEdge, GraphLog, MergedGraphCommit, MergedGraphLog, RootMeta};
+pub use topology::{
+    CommitRef, CommitRefKind, GraphCommit, GraphEdge, GraphLog, MergedGraphCommit, MergedGraphLog,
+    RootMeta,
+};
 pub use undo::UndoAction;
 pub use update::{
     ConflictState, IntegrationKind, IntegrationStrategy, PendingConflicts, SubmoduleUpdate,
@@ -322,6 +325,16 @@ impl Repo {
     /// 把另一个分支合并到当前分支(对标 WebStorm "Merge into current")。
     pub fn merge_branch(&self, branch: &str, opts: &UpdateOptions) -> Result<UpdateOutcome, Error> {
         update::merge_branch(self, branch, opts)
+    }
+
+    /// 同 [`Repo::merge_branch`],但可指定 `no_ff=true` 在可快进时仍生成合并提交。
+    pub fn merge_branch_with_mode(
+        &self,
+        branch: &str,
+        opts: &UpdateOptions,
+        no_ff: bool,
+    ) -> Result<UpdateOutcome, Error> {
+        update::merge_branch_with_mode(self, branch, opts, no_ff)
     }
 
     /// 把当前分支变基到另一个分支上(对标 WebStorm "Rebase current onto")。
