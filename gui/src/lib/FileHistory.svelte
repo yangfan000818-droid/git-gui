@@ -39,6 +39,7 @@
   } = $props();
 
   let commits: LogEntry[] = $state([]);
+  let listEl: HTMLDivElement | undefined = $state();
   let selectedCommit: LogEntry | null = $state(null);
   let diff: FileDiff | null = $state(null);
   let loading = $state(true);
@@ -50,6 +51,54 @@
   function fmtDate(s: string): string {
     return s.replace(/(\d{2}:\d{2}):\d{2}.*/, "$1");
   }
+
+  function scrollToCommit(sha: string) {
+    const row = listEl?.querySelector<HTMLElement>(
+      `[data-sha="${CSS.escape(sha)}"]`,
+    );
+    row?.scrollIntoView({ block: "nearest" });
+  }
+
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active) {
+      const tag = active.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        active.isContentEditable
+      )
+        return;
+    }
+    if (loading || error || commits.length === 0) return;
+    const isDown = e.key === "ArrowDown" || e.key === "j" || e.key === "J";
+    const isUp = e.key === "ArrowUp" || e.key === "k" || e.key === "K";
+    if (!isDown && !isUp) return;
+    e.preventDefault();
+    const cur = selectedCommit
+      ? commits.findIndex((c) => c.full_sha === selectedCommit?.full_sha)
+      : -1;
+    let next: number;
+    if (cur < 0) next = isDown ? 0 : commits.length - 1;
+    else
+      next = Math.min(commits.length - 1, Math.max(0, cur + (isDown ? 1 : -1)));
+    const commit = commits[next];
+    if (!commit) return;
+    if (selectedCommit?.full_sha !== commit.full_sha) selectCommit(commit);
+    scrollToCommit(commit.full_sha);
+  }
+
+  onMount(() => {
+    window.addEventListener("keydown", onKeydown);
+    return () => window.removeEventListener("keydown", onKeydown);
+  });
 
   onMount(async () => {
     try {
@@ -93,15 +142,25 @@
   }
 </script>
 
-<div class="overlay" role="dialog" aria-label="文件历史">
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="overlay"
+  role="dialog"
+  aria-label="文件历史"
+  tabindex="-1"
+  onclick={(e) => {
+    if (e.target === e.currentTarget) onClose();
+  }}
+>
   <div class="panel">
     <div class="header">
-      <h2>文件历史: {filePath}</h2>
+      <h2 title={filePath}>文件历史: {filePath}</h2>
       <button class="close-btn" onclick={onClose} aria-label="关闭">✕</button>
     </div>
 
     <div class="content">
-      <div class="commits-list">
+      <div class="commits-list" bind:this={listEl}>
         {#if loading}
           <p class="placeholder">加载中…</p>
         {:else if error}
@@ -113,14 +172,19 @@
             <div
               class="commit-row"
               class:selected={selectedCommit?.full_sha === commit.full_sha}
+              data-sha={commit.full_sha}
               role="button"
               tabindex="0"
               onclick={() => selectCommit(commit)}
               onkeydown={(e) => onActivate(e, () => selectCommit(commit))}
             >
               <span class="commit-sha">{commit.sha}</span>
-              <span class="commit-message">{commit.message}</span>
-              <span class="commit-author">{commit.author}</span>
+              <span class="commit-message" title={commit.message}
+                >{commit.message}</span
+              >
+              <span class="commit-author" title={commit.author}
+                >{commit.author}</span
+              >
               <span class="commit-date">{fmtDate(commit.date)}</span>
             </div>
           {/each}

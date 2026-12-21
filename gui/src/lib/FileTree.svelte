@@ -150,7 +150,7 @@
     </div>
     <span class="caret">{open ? "▾" : "▸"}</span>
     <FileIcon isDir={true} isOpen={open} />
-    <span class="dname">{dir.name}</span>
+    <span class="dname" title={dir.path}>{dir.name}</span>
     <span class="count">{dir.allPaths.length}</span>
     <span class="actions">
       {#if kind === "unstaged"}
@@ -226,7 +226,7 @@
       {/each}
     </div>
     <FileIcon name={node.name} />
-    <span class="fname">{node.name}</span>
+    <span class="fname" title={node.file.path}>{node.name}</span>
     <span class="actions">
       {#if moveTargets && onMove && clOf}
         <select

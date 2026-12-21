@@ -26,6 +26,10 @@
     action: ActionKind;
     message: string; // reword/squash 用
   }
+  interface CommitFile {
+    path: string;
+    binary: boolean;
+  }
 
   let {
     path,
@@ -74,6 +78,134 @@
     const next = [...rows];
     [next[i], next[j]] = [next[j], next[i]];
     rows = next;
+  }
+
+  // ── 拖拽重排 ──
+  let dragIndex = $state<number | null>(null);
+  let dropTarget = $state<{ index: number; after: boolean } | null>(null);
+
+  // 把 from 移到 targetIndex 前/后,返回移除后实际插入位置
+  function dropInsertIndex(
+    from: number,
+    targetIndex: number,
+    after: boolean,
+  ): number {
+    let insertAt = targetIndex + (after ? 1 : 0);
+    if (from < insertAt) insertAt--;
+    return insertAt;
+  }
+
+  function dropAfter(e: DragEvent, i: number): boolean {
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return dropTarget?.index === i ? !!dropTarget.after : false;
+    const rect = el.getBoundingClientRect();
+    return e.clientY > rect.top + rect.height / 2;
+  }
+
+  function onDragStart(e: DragEvent, i: number) {
+    if (!(e.target as Element | null)?.closest(".rb-handle")) return;
+    if (busy) {
+      e.preventDefault();
+      return;
+    }
+    dragIndex = i;
+    dropTarget = null;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", rows[i]?.full_sha ?? "");
+    }
+  }
+
+  function onDragOver(e: DragEvent, i: number) {
+    if (busy || dragIndex === null) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    const after = dropAfter(e, i);
+    if (dropInsertIndex(dragIndex, i, after) === dragIndex) {
+      if (dropTarget) dropTarget = null;
+      return;
+    }
+    if (dropTarget?.index === i && dropTarget.after === after) return;
+    dropTarget = { index: i, after };
+  }
+
+  function onDragLeave(e: DragEvent, i: number) {
+    const cur = e.currentTarget as HTMLElement | null;
+    if (cur && e.relatedTarget && cur.contains(e.relatedTarget as Node)) return;
+    if (dropTarget?.index === i) dropTarget = null;
+  }
+
+  function onDrop(e: DragEvent, i: number) {
+    e.preventDefault();
+    if (busy || dragIndex === null) {
+      dragIndex = null;
+      dropTarget = null;
+      return;
+    }
+    const after = dropAfter(e, i);
+    const from = dragIndex;
+    const insertAt = dropInsertIndex(from, i, after);
+    if (insertAt !== from) {
+      const next = [...rows];
+      const [moved] = next.splice(from, 1);
+      next.splice(insertAt, 0, moved);
+      rows = next;
+    }
+    dragIndex = null;
+    dropTarget = null;
+  }
+
+  function onDragEnd() {
+    dragIndex = null;
+    dropTarget = null;
+  }
+
+  // ── 提交详情预览(只读) ──
+  let previewSha = $state<string | null>(null);
+  let previewMessage = $state("");
+  let previewFiles = $state<CommitFile[]>([]);
+  let previewLoading = $state(false);
+  let previewError = $state("");
+  let previewRequest = 0;
+
+  async function selectPreview(r: Row) {
+    const request = ++previewRequest;
+    previewSha = r.full_sha;
+    previewLoading = true;
+    previewError = "";
+    previewMessage = "";
+    previewFiles = [];
+    try {
+      const [msg, files] = await Promise.all([
+        invoke<string>("repo_commit_message", { path, sha: r.full_sha }),
+        invoke<CommitFile[]>("repo_commit_files", { path, sha: r.full_sha }),
+      ]);
+      if (request !== previewRequest) return;
+      previewMessage = msg;
+      previewFiles = files;
+    } catch (e) {
+      if (request === previewRequest) previewError = String(e);
+    } finally {
+      if (request === previewRequest) previewLoading = false;
+    }
+  }
+
+  function closePreview() {
+    previewRequest++;
+    previewSha = null;
+    previewMessage = "";
+    previewFiles = [];
+    previewLoading = false;
+    previewError = "";
+  }
+
+  function onRowClick(e: MouseEvent, i: number) {
+    if (busy) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, select, input, textarea, a, .rb-handle"))
+      return;
+    const r = rows[i];
+    if (r) void selectPreview(r);
   }
 
   // ── 校验(与后端一致,但更早给反馈) ──
@@ -195,7 +327,28 @@
     {:else}
       <ul class="rb-list">
         {#each rows as r, i (r.full_sha)}
-          <li class="rb-item" class:rb-drop={r.action === "drop"}>
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <li
+            class="rb-item"
+            class:rb-drop={r.action === "drop"}
+            class:rb-selected={previewSha === r.full_sha}
+            class:rb-dragging={dragIndex === i}
+            class:rb-drop-before={dropTarget?.index === i && !dropTarget?.after}
+            class:rb-drop-after={dropTarget?.index === i && dropTarget?.after}
+            onclick={(e) => onRowClick(e, i)}
+            ondragstart={(e) => onDragStart(e, i)}
+            ondragover={(e) => onDragOver(e, i)}
+            ondragleave={(e) => onDragLeave(e, i)}
+            ondrop={(e) => onDrop(e, i)}
+            ondragend={onDragEnd}
+          >
+            <span
+              class="rb-handle"
+              draggable={!busy}
+              title="拖拽重排"
+              aria-hidden="true">⠿</span
+            >
             <span class="rb-reorder">
               <button
                 class="rb-mv"
@@ -227,11 +380,48 @@
                 disabled={busy}
               />
             {:else}
-              <span class="rb-subject">{r.subject}</span>
+              <span class="rb-subject" title={r.subject}>{r.subject}</span>
             {/if}
           </li>
         {/each}
       </ul>
+
+      {#if previewSha}
+        <div class="rb-preview">
+          <div class="rb-preview-head">
+            <span class="rb-preview-title">
+              提交详情 <code>{previewSha.slice(0, 8)}</code>
+            </span>
+            <button
+              class="rb-preview-close"
+              onclick={closePreview}
+              aria-label="关闭提交详情"
+              title="关闭预览">×</button
+            >
+          </div>
+          {#if previewLoading}
+            <p class="rb-preview-muted">加载提交详情中…</p>
+          {:else if previewError}
+            <p class="rb-preview-error">{previewError}</p>
+          {:else}
+            <pre class="rb-preview-msg">{previewMessage}</pre>
+            {#if previewFiles.length === 0}
+              <p class="rb-preview-muted">无文件改动</p>
+            {:else}
+              <ul class="rb-preview-files">
+                {#each previewFiles as f (f.path)}
+                  <li class="rb-preview-file">
+                    <span class="rb-preview-path" title={f.path}>{f.path}</span>
+                    {#if f.binary}
+                      <span class="rb-preview-bin">二进制</span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
+        </div>
+      {/if}
 
       <div class="rb-summary">
         保留 {summary.keep} · 折叠 {summary.fold} · 丢弃 {summary.drop}
@@ -338,9 +528,47 @@
     gap: 8px;
     padding: 4px 6px;
     border-radius: 4px;
+    position: relative;
   }
   .rb-item:hover {
-    background: var(--bg-elevated);
+    background: var(--bg-hover);
+  }
+  .rb-selected {
+    background: rgba(var(--cyan-rgb), 0.12);
+  }
+  .rb-selected:hover {
+    background: rgba(var(--cyan-rgb), 0.16);
+  }
+  .rb-dragging {
+    opacity: 0.45;
+  }
+  .rb-drop-before::before,
+  .rb-drop-after::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent-cyan);
+    pointer-events: none;
+  }
+  .rb-drop-before::before {
+    top: -1px;
+  }
+  .rb-drop-after::after {
+    bottom: -1px;
+  }
+  .rb-handle {
+    color: var(--text-muted);
+    cursor: grab;
+    font-size: 13px;
+    line-height: 1;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .rb-handle:active {
+    cursor: grabbing;
   }
   .rb-drop {
     opacity: 0.5;
@@ -401,6 +629,95 @@
     color: var(--text-primary);
     font-size: 12px;
     padding: 4px 8px;
+  }
+  .rb-preview {
+    border-top: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    padding: 8px 18px 10px;
+    max-height: 180px;
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+  .rb-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+  .rb-preview-title {
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .rb-preview-title code {
+    color: var(--text-muted);
+    font-family:
+      "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 400;
+  }
+  .rb-preview-close {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 15px;
+    cursor: pointer;
+    padding: 0 2px;
+    line-height: 1;
+  }
+  .rb-preview-close:hover {
+    color: var(--text-primary);
+  }
+  .rb-preview-muted {
+    color: var(--text-muted);
+    font-size: 12px;
+    margin: 0;
+    padding: 4px 0;
+  }
+  .rb-preview-error {
+    color: var(--color-error);
+    font-size: 12px;
+    margin: 0;
+    padding: 4px 0;
+    white-space: pre-wrap;
+  }
+  .rb-preview-msg {
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0 0 6px;
+    font-family:
+      "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .rb-preview-files {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .rb-preview-file {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .rb-preview-path {
+    color: var(--text-secondary);
+    font-family:
+      "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .rb-preview-bin {
+    color: var(--text-muted);
+    font-size: 10px;
+    flex-shrink: 0;
   }
   .rb-summary {
     color: var(--text-muted);
