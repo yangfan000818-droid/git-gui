@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { ask, message } from "@tauri-apps/plugin-dialog";
+  import { tick } from "svelte";
 
   interface BranchInfo {
     name: string;
@@ -73,10 +74,15 @@
     }) => void;
     onShowDiff?: (details: { branch: string; files: FileDiff[] }) => void;
     onCompare?: (details: {
+      repoPath: string;
       branch: string;
+      branchRef: string;
+      isRemote: boolean;
       incoming: LogEntry[];
       outgoing: LogEntry[];
     }) => void;
+    // 合并/变基等操作结果提示(由 +page 弹 Toast)。
+    onNotice?: (message: string, kind?: "success" | "info") => void;
     // 危险操作完成后上抛撤销凭据(由 +page 出带「撤销」按钮的 toast)。
     onUndoable?: (repoPath: string, message: string, action: unknown) => void;
   }
@@ -88,8 +94,13 @@
     onConflict,
     onShowDiff,
     onCompare,
+    onNotice,
     onUndoable,
   }: Props = $props();
+
+  let panelEl = $state<HTMLElement | null>(null);
+  // 用户全局设置:合并/变基是否忽略空白改动(读取失败回退 true)。
+  let ignoreWhitespace = $state(true);
 
   let branches = $state<BranchInfo[]>([]);
   let remoteBranches = $state<BranchInfo[]>([]);
@@ -194,12 +205,26 @@
   function toggleMenu(branch: BranchInfo) {
     const ref = branchRef(branch);
     openMenu = openMenu === ref ? null : ref;
+    if (openMenu !== null) {
+      // 展开后把菜单滚进可视区域,避免面板底部菜单被裁切。
+      void tick().then(() => {
+        panelEl
+          ?.querySelector<HTMLElement>(".bp-menu")
+          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
   }
 
   async function load() {
     loading = true;
     error = "";
     try {
+      try {
+        const s = await invoke<{ ignore_whitespace: boolean }>("get_settings");
+        ignoreWhitespace = s.ignore_whitespace;
+      } catch {
+        ignoreWhitespace = true;
+      }
       branches = await invoke<BranchInfo[]>("repo_branches", {
         path: repoPath,
       });
@@ -298,7 +323,11 @@
   }
 
   function mergeOptions(strategy: "Merge" | "Rebase"): UpdateOptions {
-    return { strategy, ignore_whitespace: true, recurse_submodules: false };
+    return {
+      strategy,
+      ignore_whitespace: ignoreWhitespace,
+      recurse_submodules: false,
+    };
   }
 
   function outcomeVariant(o: UpdateOutcome): string {
@@ -310,7 +339,56 @@
     return (o as unknown as Record<string, T>)[key];
   }
 
-  async function mergeInto(branch: BranchInfo) {
+  // 把 merge/rebase 的终态映射为清晰中文提示(operation 区分合并/变基方向)。
+  function noticeForOutcome(
+    o: UpdateOutcome,
+    name: string,
+    operation: "merge" | "rebase",
+  ): { message: string; kind: "success" | "info" } {
+    const variant = outcomeVariant(o);
+    if (variant === "AlreadyUpToDate") {
+      return {
+        message: `已是最新，无需${operation === "merge" ? "合并" : "变基"}`,
+        kind: "info",
+      };
+    }
+    if (variant === "FastForwarded") {
+      const d = outcomeData<{ commits: number }>(o, "FastForwarded")!;
+      return {
+        message:
+          operation === "merge"
+            ? `已将 ${name} 合并到当前分支（快进 ${d.commits} 个提交）`
+            : `已将当前分支变基到 ${name}（快进 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    if (variant === "Integrated") {
+      const d = outcomeData<{
+        commits: number;
+        strategy: "Merge" | "Rebase";
+      }>(o, "Integrated")!;
+      if (operation === "rebase" || d.strategy === "Rebase") {
+        return {
+          message: `已将当前分支变基到 ${name}（重放 ${d.commits} 个提交）`,
+          kind: "success",
+        };
+      }
+      return {
+        message: `已将 ${name} 合并到当前分支（合并 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    // Resolved
+    return {
+      message:
+        operation === "merge"
+          ? `已将 ${name} 合并到当前分支`
+          : `已将当前分支变基到 ${name}`,
+      kind: "success",
+    };
+  }
+
+  async function mergeInto(branch: BranchInfo, noFf = false) {
     switching = true;
     error = "";
     try {
@@ -318,6 +396,7 @@
         path: repoPath,
         branch: branchRef(branch),
         options: mergeOptions("Merge"),
+        noFf,
       });
       const variant = outcomeVariant(r);
       if (variant === "Conflicted") {
@@ -341,6 +420,8 @@
         error = `合并已完成，但子仓库同步失败：${d.error}`;
         return;
       }
+      const notice = noticeForOutcome(r, branch.name, "merge");
+      onNotice?.(notice.message, notice.kind);
       onSwitched();
       onClose();
     } catch (e) {
@@ -381,6 +462,8 @@
         error = `变基已完成，但子仓库同步失败：${d.error}`;
         return;
       }
+      const notice = noticeForOutcome(r, branch.name, "rebase");
+      onNotice?.(notice.message, notice.kind);
       onSwitched();
       onClose();
     } catch (e) {
@@ -416,7 +499,10 @@
         { path: repoPath, other: branchRef(branch) },
       );
       onCompare?.({
+        repoPath,
         branch: branch.name,
+        branchRef: branchRef(branch),
+        isRemote: branch.is_remote,
         incoming: cmp.incoming,
         outgoing: cmp.outgoing,
       });
@@ -637,7 +723,11 @@
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="bp-panel" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="bp-panel"
+    bind:this={panelEl}
+    onclick={(e) => e.stopPropagation()}
+  >
     <div class="bp-header">
       <h3>分支</h3>
       <button
@@ -710,7 +800,7 @@
                 disabled={busy}
                 onclick={() => quickSwitch(b)}
               >
-                <span class="bp-name">{b.name}</span>
+                <span class="bp-name" title={b.name}>{b.name}</span>
                 {#if b.is_remote}<span class="bp-checkout">检出</span>{/if}
               </button>
             </li>
@@ -727,7 +817,7 @@
                 disabled={busy}
                 onclick={() => quickSwitch(b)}
               >
-                <span class="bp-name">{b.name}</span>
+                <span class="bp-name" title={b.name}>{b.name}</span>
                 {#if b.is_remote}<span class="bp-checkout">检出</span>{/if}
               </button>
             </li>
@@ -774,12 +864,14 @@
                     disabled={busy || b.is_current}
                     onclick={() => switchTo(b.name)}
                   >
-                    <span class="bp-name">{b.name}</span>
+                    <span class="bp-name" title={b.name}>{b.name}</span>
                     {#if b.is_current}
                       <span class="bp-check">✓</span>
                     {/if}
                     {#if b.upstream}
-                      <span class="bp-upstream">{b.upstream}</span>
+                      <span class="bp-upstream" title={b.upstream}
+                        >{b.upstream}</span
+                      >
                     {/if}
                     <span class="bp-stats">
                       {#if b.ahead > 0}<span class="badge ahead"
@@ -831,14 +923,21 @@
                         onclick={() => {
                           openMenu = null;
                           mergeInto(b);
-                        }}>合并到当前分支</button
+                        }}>将「{b.name}」合并到当前</button
+                      >
+                      <button
+                        class="bp-menu-item"
+                        onclick={() => {
+                          openMenu = null;
+                          mergeInto(b, true);
+                        }}>合并到当前（--no-ff 保留分支记录）</button
                       >
                       <button
                         class="bp-menu-item"
                         onclick={() => {
                           openMenu = null;
                           rebaseOnto(b);
-                        }}>变基到当前分支</button
+                        }}>将当前分支变基到「{b.name}」</button
                       >
                       <button
                         class="bp-menu-item"
@@ -882,7 +981,7 @@
                   onclick={() => checkoutRemote(b.name)}
                   title="检出为本地跟踪分支"
                 >
-                  <span class="bp-name">{b.name}</span>
+                  <span class="bp-name" title={b.name}>{b.name}</span>
                   <span class="bp-checkout">检出</span>
                 </button>
                 <button
@@ -913,6 +1012,27 @@
                   <button
                     class="bp-menu-item"
                     onclick={() => copyBranch(b.name)}>复制分支名</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      mergeInto(b);
+                    }}>将「{b.name}」合并到当前</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      mergeInto(b, true);
+                    }}>合并到当前（--no-ff 保留分支记录）</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      rebaseOnto(b);
+                    }}>将当前分支变基到「{b.name}」</button
                   >
                   <button
                     class="bp-menu-item"

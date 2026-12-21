@@ -352,8 +352,13 @@
   }
 
   // 子仓冲突解决/放弃后:记录该子仓结果,从下一个子仓继续。
-  async function resumeAfterSub(status: SubResult["status"], detail: string) {
-    const idx = resolvingSubIndex!;
+  // idxOverride 用于「跳过此仓」:调用前已清空 conflictPath 并显式传入已记录的索引。
+  async function resumeAfterSub(
+    status: SubResult["status"],
+    detail: string,
+    idxOverride?: number,
+  ) {
+    const idx = idxOverride ?? resolvingSubIndex!;
     subResults = [
       ...subResults,
       { label: submodules[idx].label, status, detail },
@@ -361,6 +366,15 @@
     resolvingSubIndex = null;
     conflictPath = "";
     await processSubmodulesFrom(idx + 1);
+  }
+
+  // 跳过当前冲突的子仓,继续更新其余子仓。
+  // 先记录 idx 并清空 conflictPath,防止旧冲突窗口的 conflict-done 事件误推进。
+  function skipCurrentSub() {
+    if (resolvingSubIndex === null) return;
+    const idx = resolvingSubIndex;
+    conflictPath = "";
+    void resumeAfterSub("warn", "已跳过（存在冲突，可稍后在主界面解决）", idx);
   }
 
   // 独立冲突窗口解决/放弃后续跑:主仓 → 继续更新子仓;子仓 → 下一个子仓。
@@ -787,9 +801,18 @@
   {#if phase === "conflict_waiting"}
     <div class="conflict-waiting">
       <p class="cw-title">正在独立窗口中解决冲突…</p>
+      {#if resolvingSubIndex !== null}
+        <p class="cw-progress">
+          第 {resolvingSubIndex + 1} / {submodules.length} 个{targetLabel}「{submodules[
+            resolvingSubIndex
+          ].label}」
+        </p>
+        <p class="cw-remaining">
+          剩余 {submodules.length - resolvingSubIndex - 1} 个{targetLabel}待更新
+        </p>
+      {/if}
       <p class="cw-sub">
         {#if resolvingSubIndex !== null}
-          {targetLabel}「{submodules[resolvingSubIndex].label}」—
           解决后将继续更新剩余{targetLabel}
         {:else}
           解决或放弃后,本次更新会自动继续
@@ -810,6 +833,15 @@
         >
           检查状态
         </button>
+        {#if resolvingSubIndex !== null}
+          <button
+            class="btn-secondary"
+            onclick={skipCurrentSub}
+            title="跳过当前有冲突的{targetLabel},继续更新其余{targetLabel}(当前仓保持冲突状态,可稍后在主界面解决)"
+          >
+            跳过此仓，继续更新其余
+          </button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -895,8 +927,8 @@
   }
   .conflict-waiting {
     max-width: 480px;
-    background: #3a2f1d;
-    border: 1px solid #6a542b;
+    background: rgba(var(--warn-rgb), 0.12);
+    border: 1px solid rgba(var(--warn-rgb), 0.35);
     border-radius: 6px;
     padding: 16px;
   }
@@ -904,6 +936,17 @@
     margin: 0 0 6px;
     color: var(--accent-gold);
     font-weight: 600;
+  }
+  .cw-progress {
+    margin: 0 0 4px;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .cw-remaining {
+    margin: 0 0 6px;
+    color: var(--accent-gold);
+    font-size: 12px;
   }
   .cw-sub {
     margin: 0 0 12px;

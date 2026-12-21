@@ -146,7 +146,10 @@ export interface LogEntry {
 }
 
 export interface CompareResult {
+  repoPath: string;
   branch: string;
+  branchRef: string;
+  isRemote: boolean;
   incoming: LogEntry[];
   outgoing: LogEntry[];
 }

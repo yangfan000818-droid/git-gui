@@ -356,6 +356,188 @@
   let branchDiff = $state<BranchDiff | null>(null); // 分支↔工作区差异弹层(Show Diff with Working Tree)
   let compareResult = $state<CompareResult | null>(null); // 分支↔当前提交对比弹层(Compare with Current)
 
+  // ── 对比弹层:合并/变基快捷操作与提交详情预览 ──
+  type BranchUpdateOutcome =
+    | "AlreadyUpToDate"
+    | "Resolved"
+    | { FastForwarded: { commits: number } }
+    | { Integrated: { commits: number; strategy: "Merge" | "Rebase" } }
+    | { Conflicted: { files: string[] } }
+    | { StashRestoreConflict: { files: string[] } }
+    | { SubmoduleSyncFailed: { error: string } };
+  let cmpActionBusy = $state(false);
+  let cmpCommitSha = $state<string | null>(null);
+  let cmpCommitMsg = $state("");
+  let cmpCommitFiles = $state<FileDiff[]>([]);
+  let cmpCommitLoading = $state(false);
+  let cmpCommitError = $state("");
+  let cmpCommitReq = 0;
+
+  function closeCompareCommit() {
+    cmpCommitReq++;
+    cmpCommitSha = null;
+    cmpCommitMsg = "";
+    cmpCommitFiles = [];
+    cmpCommitError = "";
+    cmpCommitLoading = false;
+  }
+
+  async function selectCompareCommit(c: LogEntry) {
+    if (!compareResult) return;
+    const req = ++cmpCommitReq;
+    cmpCommitSha = c.full_sha;
+    cmpCommitLoading = true;
+    cmpCommitError = "";
+    cmpCommitMsg = "";
+    cmpCommitFiles = [];
+    const repoPath = compareResult.repoPath;
+    try {
+      const [msg, files] = await Promise.all([
+        invoke<string>("repo_commit_message", {
+          path: repoPath,
+          sha: c.full_sha,
+        }),
+        invoke<FileDiff[]>("repo_commit_files", {
+          path: repoPath,
+          sha: c.full_sha,
+        }),
+      ]);
+      if (req !== cmpCommitReq) return;
+      cmpCommitMsg = msg;
+      cmpCommitFiles = files;
+    } catch (e) {
+      if (req !== cmpCommitReq) return;
+      cmpCommitError = String(e);
+    } finally {
+      if (req === cmpCommitReq) cmpCommitLoading = false;
+    }
+  }
+
+  function compareOutcomeNotice(
+    o: BranchUpdateOutcome,
+    name: string,
+    operation: "merge" | "rebase",
+  ): { message: string; kind: "success" | "info" } {
+    const variant = typeof o === "string" ? o : Object.keys(o)[0];
+    const data = <T,>(key: string): T | undefined =>
+      typeof o === "string"
+        ? undefined
+        : (o as unknown as Record<string, T>)[key];
+    if (variant === "AlreadyUpToDate") {
+      return {
+        message: `已是最新，无需${operation === "merge" ? "合并" : "变基"}`,
+        kind: "info",
+      };
+    }
+    if (variant === "FastForwarded") {
+      const d = data<{ commits: number }>("FastForwarded")!;
+      return {
+        message:
+          operation === "merge"
+            ? `已将 ${name} 合并到当前分支（快进 ${d.commits} 个提交）`
+            : `已将当前分支变基到 ${name}（快进 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    if (variant === "Integrated") {
+      const d = data<{ commits: number; strategy: "Merge" | "Rebase" }>(
+        "Integrated",
+      )!;
+      if (operation === "rebase" || d.strategy === "Rebase") {
+        return {
+          message: `已将当前分支变基到 ${name}（重放 ${d.commits} 个提交）`,
+          kind: "success",
+        };
+      }
+      return {
+        message: `已将 ${name} 合并到当前分支（合并 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    return {
+      message:
+        operation === "merge"
+          ? `已将 ${name} 合并到当前分支`
+          : `已将当前分支变基到 ${name}`,
+      kind: "success",
+    };
+  }
+
+  async function compareIntegrate(operation: "merge" | "rebase") {
+    const cmp = compareResult;
+    if (!cmp || cmpActionBusy) return;
+    cmpActionBusy = true;
+    try {
+      let ignoreWhitespace = true;
+      try {
+        const s = await invoke<{ ignore_whitespace: boolean }>("get_settings");
+        ignoreWhitespace = s.ignore_whitespace;
+      } catch {
+        ignoreWhitespace = true;
+      }
+      const options = {
+        strategy: operation === "merge" ? "Merge" : "Rebase",
+        ignore_whitespace: ignoreWhitespace,
+        recurse_submodules: false,
+      };
+      const r =
+        operation === "merge"
+          ? await invoke<BranchUpdateOutcome>("repo_merge_branch", {
+              path: cmp.repoPath,
+              branch: cmp.branchRef,
+              options,
+              noFf: false,
+            })
+          : await invoke<BranchUpdateOutcome>("repo_rebase_branch", {
+              path: cmp.repoPath,
+              branch: cmp.branchRef,
+              options,
+            });
+      const variant = typeof r === "string" ? r : Object.keys(r)[0];
+      const stillCurrent = compareResult === cmp;
+      if (variant === "Conflicted" || variant === "StashRestoreConflict") {
+        if (stillCurrent) {
+          compareResult = null;
+          closeCompareCommit();
+          await openConflictResolutionFor(cmp.repoPath);
+        } else {
+          await refresh();
+        }
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = (r as { SubmoduleSyncFailed: { error: string } })
+          .SubmoduleSyncFailed;
+        showToast(
+          `${operation === "merge" ? "合并" : "变基"}已完成，但子仓库同步失败：${d.error}`,
+          "error",
+          6000,
+        );
+        if (stillCurrent) {
+          compareResult = null;
+          closeCompareCommit();
+        }
+        await refresh();
+        return;
+      }
+      const notice = compareOutcomeNotice(r, cmp.branch, operation);
+      if (stillCurrent) {
+        compareResult = null;
+        closeCompareCommit();
+      }
+      showToast(notice.message, notice.kind);
+      await refresh();
+    } catch (e) {
+      showToast(
+        `${operation === "merge" ? "合并" : "变基"}失败:${String(e)}`,
+        "error",
+        6000,
+      );
+    } finally {
+      cmpActionBusy = false;
+    }
+  }
+
   // 统一提交框(WebStorm 风格):一条提交信息应用于所有有暂存改动的仓库
   let commitMessage = $state("");
   // ── AI 提交助手:启用时按仓库分别持有 message(未启用 / amend 仍用上面的 commitMessage)──
@@ -659,7 +841,7 @@
       const snapshot = await readProject(project);
       if (version !== loadVersion) return;
       applySnapshot(snapshot);
-      if (workspace) historyView?.refreshHistory();
+      historyView?.refreshHistory();
       await reconcileSelection();
     } catch (e) {
       if (version === loadVersion) error = String(e);
@@ -1735,7 +1917,15 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && (showMore = false)} />
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key !== "Escape") return;
+    if (showMore) showMore = false;
+    else if (compareResult) {
+      if (!cmpActionBusy) compareResult = null;
+    } else if (branchDiff) branchDiff = null;
+  }}
+/>
 
 <main>
   <div class="titlebar-drag-region" data-tauri-drag-region></div>
@@ -1920,6 +2110,27 @@
       >
         History
       </button>
+      {#if project && activeRepo}
+        <button
+          class="repo-branch-btn tab-branch-btn"
+          onclick={() => (branchPickerRepo = activeRepo!.path)}
+          title="当前分支:点击切换分支、合并或变基"
+        >
+          {#if activeRepo.branch != null}
+            <span class="repo-branch" title={activeRepo.branch}
+              >{activeRepo.branch}</span
+            >
+            {#if activeRepo.ahead > 0}<span class="badge ahead"
+                >↑{activeRepo.ahead}</span
+              >{/if}
+            {#if activeRepo.behind > 0}<span class="badge behind"
+                >↓{activeRepo.behind}</span
+              >{/if}
+          {:else}
+            <span class="repo-branch detached">(detached)</span>
+          {/if}
+        </button>
+      {/if}
       {#if workspace}
         <label class="root-picker">
           当前仓库
@@ -2688,8 +2899,10 @@
       }}
       onCompare={(d) => {
         branchPickerRepo = null;
+        closeCompareCommit();
         compareResult = d;
       }}
+      onNotice={(msg, kind) => showToast(msg, kind ?? "success")}
     />
   {/if}
 
@@ -2721,54 +2934,113 @@
   <!-- ── 分支↔当前提交对比弹层(Compare with Current) ── -->
   {#if compareResult}
     <div class="update-overlay">
-      <div class="branch-diff-modal">
+      <div class="branch-diff-modal cmp-modal">
         <div class="bd-header">
           <h2 class="bd-title">
             对比 <span class="bd-branch">{compareResult.branch}</span> ↔ 当前分支
           </h2>
-          <button
-            class="bd-close"
-            onclick={() => (compareResult = null)}
-            title="关闭">✕</button
-          >
+          <div class="cmp-actions">
+            <button
+              class="cmp-action-btn"
+              disabled={cmpActionBusy}
+              onclick={() => void compareIntegrate("merge")}
+              title="将「{compareResult.branch}」合并到当前分支"
+              >合并到当前</button
+            >
+            <button
+              class="cmp-action-btn"
+              disabled={cmpActionBusy}
+              onclick={() => void compareIntegrate("rebase")}
+              title="将当前分支变基到「{compareResult.branch}」"
+              >变基到此分支</button
+            >
+            <button
+              class="bd-close"
+              disabled={cmpActionBusy}
+              onclick={() => {
+                if (cmpActionBusy) return;
+                compareResult = null;
+                closeCompareCommit();
+              }}
+              title="关闭">✕</button
+            >
+          </div>
         </div>
-        <div class="branch-diff-body">
-          {#snippet commitList(entries: LogEntry[])}
-            <ul class="cmp-list">
-              {#each entries as c (c.full_sha)}
-                <li class="cmp-row">
-                  <span class="cmp-sha">{c.sha}</span>
-                  <span class="cmp-msg">{c.message}</span>
-                  <span class="cmp-rmeta">{c.author} · {c.date}</span>
-                </li>
-              {/each}
-            </ul>
-          {/snippet}
-          {#if compareResult.incoming.length === 0 && compareResult.outgoing.length === 0}
-            <p class="diff-empty">两分支提交一致,无独有提交</p>
-          {:else}
-            <section class="cmp-section">
-              <h3 class="cmp-head">
-                <span class="cmp-branch">{compareResult.branch}</span> 领先当前
-                <span class="cmp-count">{compareResult.incoming.length}</span>
-              </h3>
-              {#if compareResult.incoming.length === 0}
-                <p class="cmp-none">无</p>
+        <div class="branch-diff-body cmp-body">
+          <div class="cmp-commits">
+            {#snippet commitList(entries: LogEntry[])}
+              <ul class="cmp-list">
+                {#each entries as c (c.full_sha)}
+                  <li>
+                    <button
+                      class="cmp-row"
+                      class:cmp-row-active={cmpCommitSha === c.full_sha}
+                      title={c.message}
+                      onclick={() => void selectCompareCommit(c)}
+                    >
+                      <span class="cmp-sha">{c.sha}</span>
+                      <span class="cmp-msg">{c.message}</span>
+                      <span class="cmp-rmeta">{c.author} · {c.date}</span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/snippet}
+            {#if compareResult.incoming.length === 0 && compareResult.outgoing.length === 0}
+              <p class="diff-empty">两分支提交一致,无独有提交</p>
+            {:else}
+              <section class="cmp-section">
+                <h3 class="cmp-head">
+                  <span class="cmp-branch">{compareResult.branch}</span>
+                  领先当前
+                  <span class="cmp-count">{compareResult.incoming.length}</span>
+                </h3>
+                {#if compareResult.incoming.length === 0}
+                  <p class="cmp-none">无</p>
+                {:else}
+                  {@render commitList(compareResult.incoming)}
+                {/if}
+              </section>
+              <section class="cmp-section">
+                <h3 class="cmp-head">
+                  当前领先 <span class="cmp-branch">{compareResult.branch}</span
+                  >
+                  <span class="cmp-count">{compareResult.outgoing.length}</span>
+                </h3>
+                {#if compareResult.outgoing.length === 0}
+                  <p class="cmp-none">无</p>
+                {:else}
+                  {@render commitList(compareResult.outgoing)}
+                {/if}
+              </section>
+            {/if}
+          </div>
+          {#if cmpCommitSha}
+            <aside class="cmp-detail">
+              <div class="cmp-detail-head">
+                <span class="cmp-detail-sha">{cmpCommitSha.slice(0, 8)}</span>
+                <button
+                  class="cmp-detail-close"
+                  onclick={closeCompareCommit}
+                  title="关闭提交详情"
+                  aria-label="关闭提交详情">✕</button
+                >
+              </div>
+              {#if cmpCommitLoading}
+                <p class="cmp-detail-muted">加载提交详情中…</p>
+              {:else if cmpCommitError}
+                <pre class="cmp-detail-error">{cmpCommitError}</pre>
               {:else}
-                {@render commitList(compareResult.incoming)}
+                <pre class="cmp-detail-msg">{cmpCommitMsg}</pre>
+                {#if cmpCommitFiles.length === 0}
+                  <p class="cmp-detail-muted">该提交无文件改动</p>
+                {:else}
+                  <div class="cmp-detail-diff">
+                    <DiffView compact files={cmpCommitFiles} />
+                  </div>
+                {/if}
               {/if}
-            </section>
-            <section class="cmp-section">
-              <h3 class="cmp-head">
-                当前领先 <span class="cmp-branch">{compareResult.branch}</span>
-                <span class="cmp-count">{compareResult.outgoing.length}</span>
-              </h3>
-              {#if compareResult.outgoing.length === 0}
-                <p class="cmp-none">无</p>
-              {:else}
-                {@render commitList(compareResult.outgoing)}
-              {/if}
-            </section>
+            </aside>
           {/if}
         </div>
       </div>
@@ -3200,9 +3472,13 @@
     border-radius: var(--radius-sm);
     transition: all 0.15s;
   }
-  .bd-close:hover {
+  .bd-close:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+  .bd-close:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
   .branch-diff-body {
     flex: 1;
@@ -3260,11 +3536,118 @@
     display: flex;
     align-items: baseline;
     gap: 10px;
+    width: 100%;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-dim);
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
     padding: 4px 2px;
     font-family:
       ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
     font-size: 12px;
-    border-bottom: 1px solid var(--border-dim);
+  }
+  .cmp-row:hover {
+    background: var(--bg-hover);
+  }
+  .cmp-row-active {
+    background: rgba(var(--cyan-rgb), 0.12);
+  }
+  .cmp-modal {
+    width: 1040px;
+  }
+  .cmp-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .cmp-action-btn {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+  .cmp-action-btn:hover:not(:disabled) {
+    border-color: var(--accent-cyan);
+    color: var(--accent-cyan);
+  }
+  .cmp-action-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .cmp-body {
+    display: flex;
+    gap: 12px;
+    min-height: 0;
+  }
+  .cmp-commits {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+  }
+  .cmp-detail {
+    width: 48%;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-left: 1px solid var(--border-default);
+    padding-left: 12px;
+    overflow-y: auto;
+  }
+  .cmp-detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+  .cmp-detail-sha {
+    font-family:
+      ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+    color: var(--accent-gold);
+    font-size: 12px;
+  }
+  .cmp-detail-close {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+  }
+  .cmp-detail-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .cmp-detail-msg {
+    margin: 0 0 8px;
+    color: var(--text-primary);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+  }
+  .cmp-detail-muted {
+    color: var(--text-muted);
+    font-size: 12px;
+    margin: 0;
+  }
+  .cmp-detail-error {
+    margin: 0;
+    color: var(--color-error);
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+  .cmp-detail-diff {
+    min-width: 0;
   }
   .cmp-sha {
     color: var(--accent-gold);
@@ -3685,6 +4068,10 @@
   .repo-branch-btn:hover {
     background: var(--bg-hover);
     border-color: var(--accent-cyan);
+  }
+  .tab-branch-btn {
+    align-self: center;
+    margin-left: 8px;
   }
   .repo-branch-btn::before {
     content: "";
