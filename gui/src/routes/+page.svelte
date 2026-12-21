@@ -1920,6 +1920,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (e.key !== "Escape") return;
+    if (e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
     if (showMore) showMore = false;
     else if (compareResult) {
       if (!cmpActionBusy) compareResult = null;
@@ -2732,6 +2733,8 @@
             <DiffView
               compact
               files={[selectedFile]}
+              repoPath={selectedRepoPath ?? path}
+              revision={null}
               interactive
               {selectedLines}
               onToggleLine={toggleLine}
@@ -2894,8 +2897,9 @@
         void openConflictResolutionFor(d.repoPath);
       }}
       onShowDiff={(d) => {
+        const rp = branchPickerRepo ?? path;
         branchPickerRepo = null;
-        branchDiff = d;
+        branchDiff = { ...d, repoPath: rp };
       }}
       onCompare={(d) => {
         branchPickerRepo = null;
@@ -2924,7 +2928,11 @@
           <p class="diff-empty">工作区与该分支无差异</p>
         {:else}
           <div class="branch-diff-body">
-            <DiffView files={branchDiff.files} />
+            <DiffView
+              files={branchDiff.files}
+              repoPath={branchDiff.repoPath}
+              revision={null}
+            />
           </div>
         {/if}
       </div>
@@ -3036,7 +3044,12 @@
                   <p class="cmp-detail-muted">该提交无文件改动</p>
                 {:else}
                   <div class="cmp-detail-diff">
-                    <DiffView compact files={cmpCommitFiles} />
+                    <DiffView
+                      compact
+                      files={cmpCommitFiles}
+                      repoPath={compareResult.repoPath}
+                      revision={cmpCommitSha}
+                    />
                   </div>
                 {/if}
               {/if}

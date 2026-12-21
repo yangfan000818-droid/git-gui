@@ -133,6 +133,7 @@ export interface ConflictState {
 }
 
 export interface BranchDiff {
+  repoPath?: string;
   branch: string;
   files: FileDiff[];
 }

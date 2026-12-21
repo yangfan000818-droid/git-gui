@@ -1669,6 +1669,39 @@ html body[data-theme="transparent"]
 html body[data-theme="transparent"] .diff-header {
   background: rgba(4, 9, 20, calc(0.78 + var(--window-bg-alpha, 0.7) * 0.16));
 }
+html body[data-theme="transparent"] .dm-tabs {
+  border-radius: 0;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 42%, transparent);
+}
+html body[data-theme="transparent"] .dm-tab {
+  border-radius: 0;
+  color: #b8d3ee;
+}
+html body[data-theme="transparent"] .dm-tab + .dm-tab {
+  border-left-color: color-mix(in srgb, var(--cyber-cyan) 32%, transparent);
+}
+html body[data-theme="transparent"] .dm-tab:hover {
+  background: color-mix(in srgb, var(--cyber-cyan) 12%, transparent);
+  color: #f4f9ff;
+}
+html body[data-theme="transparent"] .dm-tab.active {
+  background: color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+  color: var(--cyber-cyan);
+  text-shadow: var(--cyber-text-glow);
+}
+html body[data-theme="transparent"] .dm-nav-btn,
+html body[data-theme="transparent"] .dm-btn {
+  border-radius: 0;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+  color: #d4e8fb;
+  background: rgba(4, 10, 22, 0.72);
+}
+html body[data-theme="transparent"] .dm-nav-btn:hover:not(:disabled),
+html body[data-theme="transparent"] .dm-btn:hover {
+  border-color: var(--cyber-cyan);
+  color: var(--cyber-cyan);
+  background: color-mix(in srgb, var(--cyber-cyan) 14%, transparent);
+}
 html body[data-theme="transparent"] .hunk-header {
   background: rgba(4, 10, 22, 0.76);
 }

@@ -1,25 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
-
-  type LineKind = "Context" | "Added" | "Removed";
-  interface DiffLine {
-    kind: LineKind;
-    content: string;
-  }
-  interface Hunk {
-    old_start: number;
-    new_start: number;
-    heading: string;
-    lines: DiffLine[];
-    raw: string;
-  }
-  interface FileDiff {
-    path: string;
-    binary: boolean;
-    hunks: Hunk[];
-    header_raw: string;
-  }
+  import { computeFileMarks, type FileDiff, type LineMark } from "./diffTree";
 
   let {
     repoPath,
@@ -34,16 +16,13 @@
     onClose: () => void;
   } = $props();
 
-  // 单行的变更标记:added=纯新增,modified=改动(old 为对应的旧行,供展开对照)。
-  type Mark = { kind: "added" | "modified"; old: string[] };
-
   let lines = $state<string[]>([]);
   let loading = $state(true);
   let error = $state("");
   let binary = $state(false);
   let truncated = $state(false);
   // 1-based 行号 → 变更标记。
-  let lineMarks = $state<Map<number, Mark>>(new Map());
+  let lineMarks = $state<Map<number, LineMark>>(new Map());
   // anchor(其后发生删除的工作区行号,0=首行之前)→ 被删除的旧行。
   let deletedAt = $state<Map<number, string[]>>(new Map());
   // 当前展开对照的行(modified 看旧行 / 删除点看被删行)。
@@ -93,52 +72,17 @@
           path: repoPath,
           file: filePath,
         });
-        if (fd && !fd.binary) computeMarks(fd);
+        if (fd && !fd.binary) {
+          const marks = computeFileMarks(fd);
+          lineMarks = marks.lineMarks;
+          deletedAt = marks.deletedAt;
+        }
       }
     } catch (e) {
       error = String(e);
     } finally {
       loading = false;
     }
-  }
-
-  // 把 diff hunk 映射成逐行标记:同一变更块里有删有增=modified,只增=added,只删=删除点。
-  function computeMarks(fd: FileDiff) {
-    const marks = new Map<number, Mark>();
-    const dels = new Map<number, string[]>();
-    for (const h of fd.hunks) {
-      let newLine = h.new_start; // 该 hunk 第一行对应的新文件行号(1-based)
-      let i = 0;
-      const L = h.lines;
-      while (i < L.length) {
-        if (L[i].kind === "Context") {
-          newLine++;
-          i++;
-          continue;
-        }
-        // 收集一段连续的非上下文行(删/增混合)
-        const removed: string[] = [];
-        const added: { line: number; content: string }[] = [];
-        while (i < L.length && L[i].kind !== "Context") {
-          if (L[i].kind === "Removed") {
-            removed.push(L[i].content);
-          } else {
-            added.push({ line: newLine, content: L[i].content });
-            newLine++;
-          }
-          i++;
-        }
-        if (added.length > 0) {
-          const kind = removed.length > 0 ? "modified" : "added";
-          for (const a of added) marks.set(a.line, { kind, old: removed });
-        } else if (removed.length > 0) {
-          const anchor = newLine - 1; // 删除发生在该工作区行之后(0=首行前)
-          dels.set(anchor, [...(dels.get(anchor) ?? []), ...removed]);
-        }
-      }
-    }
-    lineMarks = marks;
-    deletedAt = dels;
   }
 
   function toggle(key: string) {
@@ -153,7 +97,11 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
   }
 
   let changeCount = $derived(lineMarks.size);
@@ -161,6 +109,9 @@
   onMount(load);
 </script>
 
+<svelte:window onkeydown={handleKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="fv-overlay"
@@ -168,7 +119,6 @@
   aria-modal="true"
   tabindex="-1"
   onclick={onClose}
-  onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -296,9 +246,9 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
     border-radius: 8px;
-    width: 860px;
-    max-width: 94%;
-    height: 84%;
+    width: min(1200px, 94vw);
+    max-width: 94vw;
+    height: 86vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;

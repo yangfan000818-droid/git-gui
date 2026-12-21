@@ -2258,6 +2258,8 @@
               <div class="diff-list">
                 <DiffView
                   files={normalDiffs}
+                  repoPath={selectedRepoPath}
+                  revision={selectedCommit.full_sha}
                   onFileHistory={(fp) => onFileHistory?.(fp, selectedRepoPath)}
                 />
               </div>
