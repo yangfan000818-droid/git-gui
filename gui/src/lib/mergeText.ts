@@ -25,9 +25,16 @@ export function swapRegionSides(regions: MergeRegion[]): MergeRegion[] {
   }));
 }
 
-// 单边:applied|ignored;冲突:undecided|left|right|both|edited。
+// 单边:applied|ignored;冲突:undecided|left|right|both|both_reversed|edited。
 export type Decision =
-  "applied" | "ignored" | "undecided" | "left" | "right" | "both" | "edited";
+  | "applied"
+  | "ignored"
+  | "undecided"
+  | "left"
+  | "right"
+  | "both"
+  | "both_reversed"
+  | "edited";
 
 // 文本段末尾补换行:拼接时少一个换行会把下一段粘到同一行。
 export function nlTerm(t: string): string {
@@ -54,6 +61,9 @@ export function regionResultText(
       if (d === "right") return r.theirs.join("");
       // ours 末行无换行(文件末尾)时补一个,否则 theirs 会粘到同一行。
       if (d === "both") return nlTerm(r.ours.join("")) + r.theirs.join("");
+      // 先右后左:同理 theirs 末行无换行时要补一个,避免 ours 粘上来。
+      if (d === "both_reversed")
+        return nlTerm(r.theirs.join("")) + r.ours.join("");
       if (d === "edited") return editedText;
       return ""; // undecided
   }

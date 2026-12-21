@@ -88,6 +88,8 @@
   let activeFile = $state(0);
   // 清单多选(⌘/Ctrl+点击):用于批量接受一侧。
   let selectedIdx = $state<number[]>([]);
+  // Shift+点击 连选锚点:普通/⌘/Ctrl 点击时更新,Shift+点击保持不动。
+  let lastClickedIdx = $state(-1);
   let view = $state<"list" | "editor">("list");
   let loading = $state(true);
   let globalError = $state("");
@@ -131,6 +133,15 @@
   let allWritten = $derived(fileStates.every((fs) => fs.written));
   let pendingCount = $derived(fileStates.filter((fs) => !fs.written).length);
   let resolvedCount = $derived(fileStates.filter((fs) => fs.written).length);
+  let contentFileCount = $derived(
+    fileStates.filter((fs) => isContentKind(fs.kind)).length,
+  );
+  // 除当前编辑文件外,是否还有未写入的内容冲突文件(供「写入并下一个」)。
+  let hasNextPending = $derived(
+    fileStates.some(
+      (fs, i) => i !== activeFile && !fs.written && isContentKind(fs.kind),
+    ),
+  );
 
   // ── 展示辅助 ──
   function repoName(): string {
@@ -231,6 +242,15 @@
   }
   onDestroy(() => clearTimeout(resumeActions));
 
+  // 内容冲突文件索引(编辑页上下切换只在可逐行合并的文件之间循环)。
+  function contentFileIndices(): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < fileStates.length; i++) {
+      if (isContentKind(fileStates[i].kind)) out.push(i);
+    }
+    return out;
+  }
+
   // 整文件取一侧:按冲突类型映射到对应后端命令。成功返回 true。
   // resolving 守卫防止单文件连点竞态;外层调用者通过 opBusy 保证仓库级串行。
   async function acceptSide(
@@ -309,6 +329,7 @@
     });
     if (idxs.length === 0) {
       selectedIdx = [];
+      lastClickedIdx = -1;
       return;
     }
     opBusy = true;
@@ -327,6 +348,7 @@
         }
       }
       selectedIdx = [];
+      lastClickedIdx = -1;
       pauseActions();
       // 逐行的 error 只有选中那行会渲染,批量失败必须汇总出来,否则静默失败。
       if (failed.length > 0) {
@@ -356,28 +378,82 @@
       ? selectedIdx.filter((x) => x !== i)
       : [...selectedIdx, i];
   }
-  // ⌘/Ctrl+点击 多选;普通点击 清多选并激活当前行。
+  // ⌘/Ctrl+点击 多选;Shift+点击 从锚点连选区间;普通点击 清多选并激活当前行。
   function rowClick(i: number, e: MouseEvent) {
     if (anyBusy) return;
     actionsPaused = false;
+    if (
+      e.shiftKey &&
+      lastClickedIdx >= 0 &&
+      lastClickedIdx < fileStates.length
+    ) {
+      const a = Math.min(lastClickedIdx, i);
+      const b = Math.max(lastClickedIdx, i);
+      const range: number[] = [];
+      for (let k = a; k <= b; k++) range.push(k);
+      if (e.metaKey || e.ctrlKey) {
+        selectedIdx = [...new Set([...selectedIdx, ...range])].sort(
+          (x, y) => x - y,
+        );
+      } else {
+        selectedIdx = range;
+      }
+      return;
+    }
     if (e.metaKey || e.ctrlKey) {
       toggleSel(i);
     } else {
       selectedIdx = [];
       selectRow(i);
     }
+    lastClickedIdx = i;
   }
   function clearSel() {
     selectedIdx = [];
+    lastClickedIdx = -1;
+  }
+  function selectAllPending() {
+    selectedIdx = fileStates.flatMap((fs, i) => (fs.written ? [] : [i]));
+    lastClickedIdx = -1;
   }
 
-  function onEditorWritten(writtenPath: string) {
+  function markWritten(writtenPath: string) {
     const fs = fileStates.find((f) => f.path === writtenPath);
     if (fs) {
       fs.written = true;
       fs.error = "";
     }
+  }
+
+  function onEditorWritten(writtenPath: string) {
+    markWritten(writtenPath);
     if (view !== "editor" || currentFile?.path !== writtenPath) return;
+    backToList();
+    advanceToNextPending();
+  }
+
+  function nextPendingContentIndex(afterIdx: number): number {
+    for (let step = 1; step <= fileStates.length; step++) {
+      const i = (afterIdx + step) % fileStates.length;
+      const fs = fileStates[i];
+      if (fs && !fs.written && isContentKind(fs.kind)) return i;
+    }
+    return -1;
+  }
+
+  // 写入并下一个:标记已解决后直接打开下一个待解决内容冲突文件,没有则返回列表。
+  function onEditorWrittenAndNext(writtenPath: string) {
+    markWritten(writtenPath);
+    if (view !== "editor" || currentFile?.path !== writtenPath) return;
+    const writtenIdx = fileStates.findIndex((f) => f.path === writtenPath);
+    const next = nextPendingContentIndex(
+      writtenIdx >= 0 ? writtenIdx : activeFile,
+    );
+    if (next >= 0) {
+      editorDirty = false;
+      activeFile = next;
+      return;
+    }
     backToList();
     advanceToNextPending();
   }
@@ -394,20 +470,48 @@
     view = "list";
   }
 
-  // 编辑页返回列表:若有未写入的取舍,确认后再返回(防丢决策状态)。
-  async function tryBack() {
-    if (anyBusy) return;
-    if (!editorDirty) return backToList();
+  // 编辑页离开前确认(返回列表 / 切换文件共用):有未写入取舍时先询问。
+  async function confirmEditorLeave(message: string): Promise<boolean> {
+    if (anyBusy) return false;
+    if (!editorDirty) return true;
     opBusy = true;
     try {
-      const ok = await ask(
-        "当前文件的选择尚未写入,确定返回列表?未写入的取舍将丢弃。",
-        { title: "未保存", kind: "warning" },
-      );
-      if (ok) backToList();
+      return await ask(message, { title: "未保存", kind: "warning" });
     } finally {
       opBusy = false;
     }
+  }
+
+  // 编辑页返回列表:若有未写入的取舍,确认后再返回(防丢决策状态)。
+  async function tryBack() {
+    if (
+      !(await confirmEditorLeave(
+        "当前文件的选择尚未写入,确定返回列表?未写入的取舍将丢弃。",
+      ))
+    )
+      return;
+    backToList();
+  }
+
+  // 编辑页上下切换:在内容冲突文件之间循环,切换前同样确认未写入取舍。
+  async function switchContentFile(dir: 1 | -1) {
+    if (anyBusy) return;
+    const list = contentFileIndices();
+    if (list.length < 2) return;
+    const pos = list.indexOf(activeFile);
+    const next =
+      pos < 0
+        ? dir === 1
+          ? list[0]
+          : list[list.length - 1]
+        : list[(pos + dir + list.length) % list.length];
+    if (next === activeFile) return;
+    const ok = await confirmEditorLeave(
+      "当前文件的选择尚未写入,确定切换到其他冲突文件?未写入的取舍将丢弃。",
+    );
+    if (!ok) return;
+    editorDirty = false;
+    activeFile = next;
   }
 
   // ── 继续 / 放弃:仓库级互斥守卫,双击或撤销期间不会并发跑 commit / rebase --continue ──
@@ -492,7 +596,19 @@
         onclick={tryBack}
         aria-label="返回文件列表">← 返回列表</button
       >
-      <span class="ed-path">{currentFile.path}</span>
+      <button
+        class="btn-nav"
+        disabled={anyBusy || contentFileCount < 2}
+        onclick={() => void switchContentFile(-1)}
+        title="上一个内容冲突文件">← 上一个</button
+      >
+      <span class="ed-path" title={currentFile.path}>{currentFile.path}</span>
+      <button
+        class="btn-nav"
+        disabled={anyBusy || contentFileCount < 2}
+        onclick={() => void switchContentFile(1)}
+        title="下一个内容冲突文件">下一个 →</button
+      >
       {#if pendingCount > 0}
         <span class="cv-hint">还有 {pendingCount} 个待解决</span>
       {/if}
@@ -508,8 +624,10 @@
           {reversed}
           {localLabel}
           {incomingLabel}
+          {hasNextPending}
           bind:busy={opBusy}
           onWritten={onEditorWritten}
+          onWrittenAndNext={onEditorWrittenAndNext}
           onDirtyChange={(d) => (editorDirty = d)}
         />
       {/key}
@@ -535,7 +653,8 @@
       </p>
       {#if fileStates.length > 0}
         <p class="cf-tip">
-          提示:按住 ⌘(Mac)/ Ctrl(Win) 点击文件可多选,右侧批量接受一侧。
+          提示:按住 ⌘(Mac)/ Ctrl(Win)
+          点击文件可多选,Shift+点击可连续选择一段范围,右侧批量接受一侧。
         </p>
       {/if}
     </div>
@@ -579,7 +698,7 @@
               onclick={(e) => rowClick(i, e)}
               ondblclick={() => openMerge(i)}
             >
-              <span class="cf-c-name">
+              <span class="cf-c-name" title={fs.path}>
                 <span class="cf-icon" aria-hidden="true"
                   >{isSelected(i) ? "☑" : fileIcon(fs)}</span
                 >
@@ -608,6 +727,14 @@
       </div>
 
       <aside class="cf-actions" inert={actionsPaused}>
+        {#if pendingCount >= 2}
+          <button
+            class="btn-act"
+            disabled={anyBusy}
+            onclick={selectAllPending}
+            title={`选中全部 ${pendingCount} 个待解决文件`}>全选待解决</button
+          >
+        {/if}
         {#if selectedIdx.length > 0}
           <p class="cf-act-note">已选 {selectedIdx.length} 个文件</p>
           <button
@@ -1018,6 +1145,10 @@
   }
   .btn-nav:hover {
     background: var(--border-default);
+  }
+  .btn-nav:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   /* ── 底部操作 ── */

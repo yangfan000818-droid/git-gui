@@ -69,6 +69,22 @@ describe("regionResultText", () => {
     expect(regionResultText(r, "both", "")).toBe("o\nt");
   });
 
+  it("冲突取两者(先右后左):theirs 在前、ours 在后", () => {
+    const r = conflict(["o\n"], ["t\n"]);
+    expect(regionResultText(r, "both_reversed", "")).toBe("t\no\n");
+  });
+
+  it("冲突取两者(先右后左):theirs 末行无换行时补换行,ours 末尾保持原样", () => {
+    const r = conflict(["o"], ["t"]);
+    expect(regionResultText(r, "both_reversed", "")).toBe("t\no");
+    expect(
+      regionResultText(conflict(["o\n"], ["t"]), "both_reversed", ""),
+    ).toBe("t\no\n");
+    expect(
+      regionResultText(conflict(["o"], ["t\n"]), "both_reversed", ""),
+    ).toBe("t\no");
+  });
+
   it("冲突 edited 使用编辑文本", () => {
     const r = conflict(["o\n"], ["t\n"]);
     expect(regionResultText(r, "edited", "x\n")).toBe("x\n");
@@ -153,6 +169,27 @@ describe("manualDraft", () => {
         "o2\n",
     );
     expect(hasConflictMarkers(draft)).toBe(true);
+  });
+
+  it("both_reversed 在 manualDraft 中与 mergeResult 结果一致(含换行边界)", () => {
+    const regions = [
+      unchanged(["head\n"]),
+      conflict(["o"], ["t"]),
+      unchanged(["tail\n"]),
+    ];
+    for (const reversed of [false, true]) {
+      const draft = manualDraft(
+        regions,
+        ["applied", "both_reversed", "applied"],
+        [],
+        reversed,
+      );
+      expect(draft).toBe("head\nt\no\ntail\n");
+      expect(draft).toBe(
+        mergeResult(regions, ["applied", "both_reversed", "applied"], []),
+      );
+      expect(hasConflictMarkers(draft)).toBe(false);
+    }
   });
 });
 

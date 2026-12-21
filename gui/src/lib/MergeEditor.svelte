@@ -25,7 +25,9 @@
     localLabel,
     incomingLabel,
     busy = $bindable(false),
+    hasNextPending = false,
     onWritten,
+    onWrittenAndNext,
     onDirtyChange,
   }: {
     path: string;
@@ -34,7 +36,9 @@
     localLabel: string;
     incomingLabel: string;
     busy?: boolean;
+    hasNextPending?: boolean;
     onWritten: (writtenPath: string) => void;
+    onWrittenAndNext?: (writtenPath: string) => void;
     onDirtyChange?: (dirty: boolean) => void;
   } = $props();
 
@@ -52,6 +56,10 @@
   // 各 region 的 DOM 元素,供冲突导航滚动定位。
   let regionEls = $state<(HTMLElement | null)[]>([]);
   let focusIdx = $state(-1);
+  // 视图开关:长行自动换行 / 全局显示冲突块共同祖先 BASE。
+  let wrapLines = $state(false);
+  let showBase = $state(false);
+  let baseOpen = $state<Record<number, boolean>>({});
 
   function markDirty() {
     dirty = true;
@@ -129,6 +137,7 @@
     return regions.map((r) => ({
       ours: oursTok(r).map((toks) => ({ no: ++oN, toks })),
       theirs: theirsTok(r).map((toks) => ({ no: ++tN, toks })),
+      base: splitLines(r.base.join("")),
     }));
   });
 
@@ -141,6 +150,7 @@
       decision: decisions[i],
       ours: sideBands[i].ours,
       theirs: sideBands[i].theirs,
+      base: sideBands[i].base,
       result: splitLines(regionResultText(i)).map((text) => ({
         no: ++rN,
         text,
@@ -283,8 +293,14 @@
     else editResult(i);
   }
 
-  // 键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑(在文本框内输入或手动编辑模式时不触发)。
+  // 键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · B 右+左 · e 编辑(在文本框内输入或手动编辑模式时不触发)。
+  // ⌘S / Ctrl+S 在任意焦点(含 textarea/input)下触发写入。
   function handleKey(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (canWrite()) void write(false);
+      return;
+    }
     if (loading || busy || manualMode || e.ctrlKey || e.metaKey || e.altKey)
       return;
     const t = e.target as HTMLElement | null;
@@ -308,7 +324,8 @@
         decideFocused("right");
         break;
       case "b":
-        decideFocused("both");
+      case "B":
+        decideFocused(e.key === "B" || e.shiftKey ? "both_reversed" : "both");
         break;
       case "e":
         editFocused();
@@ -324,6 +341,20 @@
   type DisplayItem = { gap: false; idx: number } | { gap: true; count: number };
   const FOLD_CTX = 3;
   const FOLD_THRESHOLD = 10;
+  let foldableContextIds = $derived(
+    regions.flatMap((r, i) =>
+      r.kind === "Unchanged" && r.ours.length > FOLD_THRESHOLD ? [i] : [],
+    ),
+  );
+  let allContextExpanded = $derived(
+    foldableContextIds.length > 0 &&
+      foldableContextIds.every((i) => !!expanded[i]),
+  );
+  function toggleAllContext() {
+    if (foldableContextIds.length === 0) return;
+    const open = !allContextExpanded;
+    for (const i of foldableContextIds) expanded[i] = open;
+  }
   function displayItems(
     kind: RegionKind,
     total: number,
@@ -347,16 +378,28 @@
     expanded[i] = !expanded[i];
   }
 
+  // 冲突块 BASE(共同祖先)带的显示:全局开关 + 每块单独覆盖。
+  function baseVisible(i: number): boolean {
+    return showBase ? baseOpen[i] !== false : baseOpen[i] === true;
+  }
+  function toggleBase(i: number) {
+    baseOpen[i] = !baseVisible(i);
+  }
+
   // ── 写回 ──
   let writing = $state(false);
-  async function write() {
-    if (busy || loading) return;
-    if (!manualMode && (loadError || regions.length === 0 || undecided > 0))
-      return;
+  function canWrite(): boolean {
+    if (busy || loading) return false;
+    if (manualMode) return true;
+    return !loadError && regions.length > 0 && undecided === 0;
+  }
+  async function write(openNext = false) {
+    if (!canWrite()) return;
     const filePath = file;
     busy = true;
     writing = true;
     error = "";
+    let okWrite = false;
     try {
       const text = manualMode ? manualText : fullText;
       if (hasConflictMarkers(text)) {
@@ -381,12 +424,16 @@
       }
       await invoke("resolve_conflict_file", { path, filePath, text });
       dirty = false;
-      onWritten(filePath);
+      okWrite = true;
     } catch (e) {
       error = String(e);
     } finally {
       writing = false;
       busy = false;
+    }
+    if (okWrite) {
+      if (openNext && onWrittenAndNext) onWrittenAndNext(filePath);
+      else onWritten(filePath);
     }
   }
 
@@ -464,7 +511,8 @@
   }
 
   // 冲突块编辑框:挂载即聚焦 + 高度随内容自适应(免再点一次、免固定高度)。
-  function editArea(node: HTMLTextAreaElement) {
+  // 自动换行切换时重算高度(换行后行数变多,旧高度会裁掉内容)。
+  function editArea(node: HTMLTextAreaElement, _wrap: boolean) {
     const grow = () => {
       node.style.height = "auto";
       node.style.height = `${Math.max(60, node.scrollHeight)}px`;
@@ -473,6 +521,9 @@
     node.addEventListener("input", grow);
     node.focus();
     return {
+      update() {
+        grow();
+      },
       destroy() {
         node.removeEventListener("input", grow);
       },
@@ -490,7 +541,7 @@
 
 <svelte:window onkeydown={handleKey} />
 
-<div class="merge-editor" inert={busy}>
+<div class="merge-editor" class:me-wrap={wrapLines} inert={busy}>
   {#if error}
     <pre class="me-error">{error}</pre>
   {/if}
@@ -505,9 +556,20 @@
       {#if regions.length > 0}
         <button class="me-btn" onclick={exitManual}>返回三栏</button>
       {/if}
-      <button class="me-btn me-primary" disabled={writing} onclick={write}>
-        {writing ? "写入中…" : "写入"}
-      </button>
+      <button
+        class="me-btn me-primary"
+        disabled={writing}
+        onclick={() => write()}>{writing ? "写入中…" : "写入"}</button
+      >
+      {#if hasNextPending}
+        <button
+          class="me-btn me-primary"
+          disabled={writing}
+          title="写入当前文件并打开下一个待解决冲突"
+          onclick={() => write(true)}
+          >{writing ? "写入中…" : "写入并下一个"}</button
+        >
+      {/if}
     </div>
     <textarea
       class="me-manual"
@@ -540,9 +602,38 @@
       {/if}
       <span
         class="me-keys"
-        title="键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · e 编辑">⌨</span
+        title="键盘:j/k 跳冲突 · 1/2 取左右 · b 两者 · B 右+左 · e 编辑 · ⌘S 写入"
+        >⌨</span
       >
       <span class="me-spacer"></span>
+      <button
+        class="me-btn"
+        class:on={wrapLines}
+        aria-pressed={wrapLines}
+        onclick={() => (wrapLines = !wrapLines)}
+        title="长行自动换行显示">自动换行</button
+      >
+      <button
+        class="me-btn"
+        disabled={foldableContextIds.length === 0}
+        onclick={toggleAllContext}
+        title={foldableContextIds.length === 0
+          ? "没有可折叠的长未改动上下文"
+          : allContextExpanded
+            ? "折叠所有长未改动上下文"
+            : "展开所有折叠的未改动上下文"}
+        >{allContextExpanded ? "折叠上下文" : "展开全部上下文"}</button
+      >
+      <button
+        class="me-btn"
+        class:on={showBase}
+        aria-pressed={showBase}
+        onclick={() => {
+          showBase = !showBase;
+          baseOpen = {};
+        }}
+        title="全局显示/隐藏冲突块共同祖先 BASE">显示 Base</button
+      >
       <button
         class="me-btn"
         disabled={loadError || regions.length === 0}
@@ -572,10 +663,28 @@
           : undecided > 0
             ? `还有 ${undecided} 个冲突未决`
             : "写入并标记已解决"}
-        onclick={write}
+        onclick={() => write()}
       >
         {writing ? "写入中…" : "写入"}
       </button>
+      {#if hasNextPending}
+        <button
+          class="me-btn me-primary"
+          disabled={loading ||
+            loadError ||
+            regions.length === 0 ||
+            undecided > 0 ||
+            writing}
+          title={loadError
+            ? "合并视图加载失败,无法写入"
+            : undecided > 0
+              ? `还有 ${undecided} 个冲突未决`
+              : "写入当前文件并打开下一个待解决冲突"}
+          onclick={() => write(true)}
+        >
+          {writing ? "写入中…" : "写入并下一个"}
+        </button>
+      {/if}
     </div>
 
     <!-- ── 主体:粘顶表头 + 每区域一行 5 列网格(ours │中缝│ 结果 │中缝│ theirs) ── -->
@@ -614,6 +723,18 @@
           )}"
           class:region-focus={focused}
         >
+          {#if band.kind === "Conflict" && baseVisible(band.i)}
+            <div class="base-band">
+              <div class="base-head">BASE（共同祖先）</div>
+              {#if band.base.length === 0}
+                <div class="base-empty">（共同祖先中无此段）</div>
+              {:else}
+                {#each band.base as line, li (li)}
+                  <div class="base-line">{line}</div>
+                {/each}
+              {/if}
+            </div>
+          {/if}
           <!-- ours -->
           <div class="col col-ours" use:hsync={"ours"}>
             {#each oursItems as it (it.gap ? "g" : "r" + it.idx)}
@@ -648,6 +769,16 @@
                 title="两者都要(左+右)"
                 onclick={() => setDecision(band.i, "both")}>±</button
               >
+              <button
+                class="chev chev-mini"
+                class:on={baseVisible(band.i)}
+                aria-pressed={baseVisible(band.i)}
+                aria-label="BASE（共同祖先）"
+                title={baseVisible(band.i)
+                  ? "收起 BASE（共同祖先）"
+                  : "展开 BASE（共同祖先）"}
+                onclick={() => toggleBase(band.i)}>B</button
+              >
             {:else if band.kind === "OursOnly" || band.kind === "BothSame"}
               <button
                 class="chev"
@@ -671,7 +802,7 @@
                 class="me-edit"
                 bind:value={edited[band.i]}
                 oninput={markDirty}
-                use:editArea
+                use:editArea={wrapLines}
                 spellcheck="false"></textarea>
             {:else if editable}
               <div
@@ -736,6 +867,12 @@
                 class:on={band.decision === "right"}
                 title={"采用右侧（" + incomingLabel + "）"}
                 onclick={() => setDecision(band.i, "right")}>«</button
+              >
+              <button
+                class="chev chev-mini"
+                class:on={band.decision === "both_reversed"}
+                title="两者都要（右+左）"
+                onclick={() => setDecision(band.i, "both_reversed")}>∓</button
               >
               <button
                 class="chev chev-mini"
@@ -847,6 +984,14 @@
     opacity: 0.4;
     cursor: default;
   }
+  .me-btn.on {
+    border-color: var(--accent-cyan);
+    color: var(--accent-cyan);
+    background: rgba(var(--cyan-rgb), 0.14);
+  }
+  .me-btn.on:hover {
+    background: rgba(var(--cyan-rgb), 0.22);
+  }
   .me-icon {
     width: 28px;
     padding: 4px 0;
@@ -874,6 +1019,34 @@
     display: grid;
     /* 对标 WebStorm:三栏等宽,中缝承载接受箭头 */
     grid-template-columns: 1fr 40px 1fr 40px 1fr;
+  }
+
+  /* ── 共同祖先 BASE 带(冲突块内展开,横跨 5 列) ── */
+  .base-band {
+    grid-column: 1 / -1;
+    min-width: 0;
+    padding: 4px 12px 6px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: 12px;
+    overflow-x: auto;
+  }
+  .base-head {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--accent-gold);
+    margin-bottom: 2px;
+    user-select: none;
+  }
+  .base-line {
+    white-space: pre;
+    min-height: 1.5em;
+  }
+  .base-empty {
+    color: var(--text-muted);
+    font-style: italic;
   }
 
   /* ── 三栏标题(容器内粘顶,与内容列严格对齐) ── */
@@ -1046,6 +1219,20 @@
     display: flex;
     white-space: pre;
     min-height: 1.6em;
+    min-width: 0;
+  }
+  /* 自动换行:长行在列宽内折行,不再横向滚动 */
+  .me-wrap .ln {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .me-wrap .lt {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .me-wrap .base-line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   /* 折叠的未改动段占位行(三列同高对齐;result 列那行可点展开) */
   .ln-gap {
@@ -1116,7 +1303,12 @@
     font-size: 13px;
     line-height: 1.6;
     white-space: pre;
-    overflow: hidden;
+    overflow-x: auto;
+  }
+  .me-wrap .me-edit {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-x: hidden;
   }
 
   /* ── 整文件手动编辑 ── */
