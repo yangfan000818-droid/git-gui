@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "gitsail-cli"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "dirs",
  "gitcore",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "gui"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "futures-util",
  "gitcore",
