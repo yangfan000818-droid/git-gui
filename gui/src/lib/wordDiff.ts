@@ -48,6 +48,7 @@ export function lcsChanged(a: string[], b: string[]): boolean[] {
 // 把 text 相对 other 做词级 diff,按行分组返回 token(供模板高亮)。
 // 行数与 text 的行数一致(末尾换行不产生额外空行)。
 export function wordDiffLines(text: string, other: string): WordTok[][] {
+  if (text === "") return [];
   const toks = tokenize(text);
   const changed = lcsChanged(toks, tokenize(other));
   const lines: WordTok[][] = [[]];

@@ -1,6 +1,8 @@
 mod ai;
 pub mod askpass;
 mod credentials;
+#[cfg(target_os = "macos")]
+mod glass;
 mod panic_log;
 
 use std::collections::HashMap;
@@ -212,32 +214,78 @@ impl Default for AppSettings {
     }
 }
 
-impl AppSettings {
-    fn load_file(app: &AppHandle) -> Self {
-        let path = Self::config_path(app);
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(object) = value.as_object_mut() {
-                    if object.remove("ai_api_key").is_some() {
-                        if let Ok(cleaned) = serde_json::to_string_pretty(&value) {
-                            let _ = fs::write(&path, cleaned);
-                        }
-                    }
-                }
+/// settings.json 的磁盘格式：AppSettings + 持久化的 AI Key。
+/// `ai_api_key` 只落盘，不进 AppSettings，避免经 get_settings 回传给前端。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSettings {
+    #[serde(flatten)]
+    settings: AppSettings,
+    /// AI API Key（明文存本机 settings.json，文件权限 600）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_api_key: Option<String>,
+}
+
+impl StoredSettings {
+    /// 解析 settings.json 内容；损坏时回退默认设置、无 Key。
+    fn parse(content: &str) -> (AppSettings, Option<String>) {
+        match serde_json::from_str::<StoredSettings>(content) {
+            Ok(stored) => {
+                let key = stored
+                    .ai_api_key
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty());
+                (stored.settings, key)
             }
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
+            Err(_) => (AppSettings::default(), None),
         }
     }
 
-    fn save(&self, app: &AppHandle) -> Result<(), String> {
+    /// 序列化为磁盘 JSON；`api_key` 为空/纯空白时不写入 `ai_api_key`。
+    fn to_json(settings: &AppSettings, api_key: Option<&str>) -> Result<String, String> {
+        let stored = StoredSettings {
+            settings: settings.clone(),
+            ai_api_key: api_key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty()),
+        };
+        serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())
+    }
+}
+
+/// settings.json 可能含明文 API Key，权限收紧为 600（仅当前用户可读写）。
+#[cfg(unix)]
+fn restrict_settings_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_settings_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+impl AppSettings {
+    /// 读取 settings.json，同时取出持久化的 AI Key。
+    fn load_file_with_key(app: &AppHandle) -> (Self, Option<String>) {
+        let path = Self::config_path(app);
+        match fs::read_to_string(&path) {
+            Ok(content) => StoredSettings::parse(&content),
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    fn load_file(app: &AppHandle) -> Self {
+        Self::load_file_with_key(app).0
+    }
+
+    fn save(&self, app: &AppHandle, api_key: Option<&str>) -> Result<(), String> {
         let path = Self::config_path(app);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let content = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, content).map_err(|e| e.to_string())
+        let content = StoredSettings::to_json(self, api_key)?;
+        fs::write(&path, content).map_err(|e| e.to_string())?;
+        restrict_settings_permissions(&path).map_err(|e| e.to_string())
     }
 
     fn config_path(app: &AppHandle) -> PathBuf {
@@ -280,36 +328,61 @@ fn save_settings(
     if matches!(&key_update, ApiKeyUpdate::Set(value) if value.trim().is_empty()) {
         return Err("新 API Key 不能为空;如需删除请使用清除操作".into());
     }
-    settings.save(&app)?;
-    match key_update {
-        ApiKeyUpdate::Keep => {}
-        ApiKeyUpdate::Set(value) => key.replace(Some(value.trim().to_owned())),
-        ApiKeyUpdate::Delete => key.replace(None),
-    }
+    let next_key = match key_update {
+        ApiKeyUpdate::Keep => key.get(),
+        ApiKeyUpdate::Set(value) => Some(value.trim().to_owned()),
+        ApiKeyUpdate::Delete => None,
+    };
+    // Key 随 settings.json 一并落盘（600 权限），重启后由 setup 恢复到会话。
+    settings.save(&app, next_key.as_deref())?;
+    key.replace(next_key);
     Ok(())
 }
 
 #[cfg(test)]
 mod settings_tests {
-    use super::{AppSettings, SessionApiKey, SettingsResponse};
+    use super::{AppSettings, SessionApiKey, SettingsResponse, StoredSettings};
 
     #[test]
-    fn settings_ignore_legacy_key_and_never_return_session_key() {
-        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
-        json["ai_api_key"] = "legacy-secret".into();
-        let settings = serde_json::from_value::<AppSettings>(json).unwrap();
+    fn stored_settings_roundtrip_keeps_key_on_disk_only() {
+        let settings = AppSettings::default();
+        let json = StoredSettings::to_json(&settings, Some("  local-secret  ")).unwrap();
+        assert!(json.contains("\"ai_api_key\": \"local-secret\""));
+        let (parsed, key) = StoredSettings::parse(&json);
+        assert_eq!(key.as_deref(), Some("local-secret"));
+        assert_eq!(parsed.ai_base_url, settings.ai_base_url);
+        assert_eq!(parsed.ai_model, settings.ai_model);
+    }
+
+    #[test]
+    fn stored_settings_omits_empty_key() {
+        let json = StoredSettings::to_json(&AppSettings::default(), Some("   ")).unwrap();
+        assert!(!json.contains("ai_api_key"));
+        assert!(StoredSettings::parse(&json).1.is_none());
+        let json = StoredSettings::to_json(&AppSettings::default(), None).unwrap();
+        assert!(!json.contains("ai_api_key"));
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_defaults() {
+        let (settings, key) = StoredSettings::parse("{ not json");
+        assert_eq!(settings.ai_model, "gpt-4o-mini");
+        assert!(key.is_none());
+    }
+
+    #[test]
+    fn settings_response_never_returns_key() {
         let key = SessionApiKey::default();
         assert!(!key.is_configured());
         key.replace(Some("session-secret".into()));
         let response = serde_json::to_value(SettingsResponse {
-            settings,
+            settings: AppSettings::default(),
             ai_configured: key.is_configured(),
         })
         .unwrap();
         assert_eq!(response["ai_configured"], true);
         assert!(response.get("ai_api_key").is_none());
         assert!(!response.to_string().contains("secret"));
-        assert!(SessionApiKey::default().get().is_none());
         key.replace(None);
         assert!(!key.is_configured());
     }
@@ -317,14 +390,17 @@ mod settings_tests {
 
 // ── 冲突解决窗口上下文:开窗时写入,窗口挂载时取出 ──
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ConflictContext {
     path: String,
     initial_file: Option<String>,
 }
 
 #[derive(Default)]
-struct ConflictCtx(Mutex<Option<ConflictContext>>);
+struct ConflictCtx {
+    current: Mutex<Option<ConflictContext>>,
+    open_lock: Mutex<()>,
+}
 
 // ── 取消注册表:op_id → CancelToken,供前端取消长操作 ──
 
@@ -363,7 +439,11 @@ impl Default for WatchState {
 }
 
 #[tauri::command]
-fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Result<(), String> {
+fn start_watch(
+    app: AppHandle,
+    paths: Vec<PathBuf>,
+    state: State<'_, WatchState>,
+) -> Result<(), String> {
     // 停掉旧的 watcher(释放即停)并重新开始监视。
     *state.watcher.lock().unwrap() = None;
 
@@ -479,6 +559,23 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     })
     .map_err(|e| e.to_string())?;
 
+    // 一个工作树不可访问时保留其它仓库的监听。
+    let mut errors = Vec::new();
+    for path in paths {
+        if let Err(e) = watch_root(&mut watcher, &path) {
+            errors.push(format!("{}：{e}", path.display()));
+        }
+    }
+
+    *state.watcher.lock().unwrap() = Some(watcher);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn watch_root(watcher: &mut RecommendedWatcher, path: &Path) -> Result<(), String> {
     // 监视工作目录。macOS/Linux 递归:FSEvents/inotify 下深层源码改动(编辑器保存
     // src/** 等)才能触发自动刷新,噪声由上面的目录名单过滤。Windows 维持非递归:
     // ReadDirectoryChangesW 递归监视大目录会灌满内核 buffer 丢事件,深层改动由
@@ -488,7 +585,7 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     #[cfg(not(target_os = "windows"))]
     let workdir_mode = RecursiveMode::Recursive;
     watcher
-        .watch(Path::new(&path), workdir_mode)
+        .watch(path, workdir_mode)
         .map_err(|e| e.to_string())?;
 
     // 监视 .git,但不递归整个 .git:其 objects/ 在 fetch/gc 时写入量极大,Windows 的
@@ -500,27 +597,40 @@ fn start_watch(app: AppHandle, path: String, state: State<'_, WatchState>) -> Re
     //   - .git/modules(递归,若有子模块):子模块 git 目录在此,其 refs 变化需监视,
     //     否则子模块分支切换不会自动刷新。
     // (顶层 index/index.lock 仍会触发,由下游事件过滤兜底跳过。)
-    let git_dir = Path::new(&path).join(".git");
-    if git_dir.is_dir() {
+    let marker = path.join(".git");
+    let (git_dir, common_dir) = if marker.is_file() {
+        Repo::open(path)
+            .and_then(|repo| repo.git_directories())
+            .map_err(|e| e.to_string())?
+    } else {
+        (marker.clone(), marker)
+    };
+    if git_dir != common_dir {
         watcher
             .watch(&git_dir, RecursiveMode::NonRecursive)
             .map_err(|e| e.to_string())?;
-        let refs_dir = git_dir.join("refs");
-        if refs_dir.is_dir() {
+    }
+    watcher
+        .watch(&common_dir, RecursiveMode::NonRecursive)
+        .map_err(|e| e.to_string())?;
+    for dir in [common_dir.join("refs"), git_dir.join("modules")] {
+        if dir.is_dir() {
             watcher
-                .watch(&refs_dir, RecursiveMode::Recursive)
-                .map_err(|e| e.to_string())?;
-        }
-        let modules_dir = git_dir.join("modules");
-        if modules_dir.is_dir() {
-            watcher
-                .watch(&modules_dir, RecursiveMode::Recursive)
+                .watch(&dir, RecursiveMode::Recursive)
                 .map_err(|e| e.to_string())?;
         }
     }
 
-    *state.watcher.lock().unwrap() = Some(watcher);
     Ok(())
+}
+
+#[tauri::command]
+async fn discover_project(path: String) -> Result<gitcore::Project, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        gitcore::discover_project(Path::new(&path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ── Changes 视图命令 ──
@@ -820,10 +930,11 @@ async fn repo_stash_push(
 
 /// 应用指定 stash(保留 stash)。
 #[tauri::command]
-async fn repo_stash_apply(path: String, reff: String) -> Result<(), String> {
+async fn repo_stash_apply(path: String, reff: String, oid: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_apply(&reff).map_err(|e| e.to_string())
+        repo.stash_apply_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -831,10 +942,15 @@ async fn repo_stash_apply(path: String, reff: String) -> Result<(), String> {
 
 /// 弹出指定 stash(应用 + 删除;冲突则保留 stash)。
 #[tauri::command]
-async fn repo_stash_pop(path: String, reff: String) -> Result<PopResult, String> {
+async fn repo_stash_pop(
+    path: String,
+    reff: String,
+    oid: Option<String>,
+) -> Result<PopResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_pop(&reff).map_err(|e| e.to_string())
+        repo.stash_pop_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -842,10 +958,15 @@ async fn repo_stash_pop(path: String, reff: String) -> Result<PopResult, String>
 
 /// 丢弃指定 stash。返回撤销凭据。
 #[tauri::command]
-async fn repo_stash_drop(path: String, reff: String) -> Result<gitcore::UndoAction, String> {
+async fn repo_stash_drop(
+    path: String,
+    reff: String,
+    oid: Option<String>,
+) -> Result<gitcore::UndoAction, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.stash_drop(&reff).map_err(|e| e.to_string())
+        repo.stash_drop_checked(&reff, oid.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -853,14 +974,49 @@ async fn repo_stash_drop(path: String, reff: String) -> Result<gitcore::UndoActi
 
 /// 初始化/更新子仓库到父仓库记录的提交。可能较慢(需 clone/fetch),故 spawn_blocking。
 #[tauri::command]
-async fn repo_submodule_update(path: String, sub_path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn repo_submodule_update(
+    path: String,
+    sub_path: String,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
+) -> Result<(), String> {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.submodule_update(Path::new(&sub_path))
+        repo.submodule_update_cancellable(Path::new(&sub_path), &cancel)
             .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_workspace_root(
+    path: String,
+    options: UpdateOptions,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
+) -> Result<SubmoduleUpdate, String> {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
+        repo.update_workspace_root_cancellable(&options, &cancel)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
 }
 
 /// 把子仓更新到它当前分支的 upstream 并留在该分支(对标 WebStorm,不 detach)。
@@ -870,14 +1026,23 @@ async fn repo_update_submodule_on_branch(
     path: String,
     sub_path: String,
     options: UpdateOptions,
+    op_id: Option<String>,
+    state: State<'_, CancelRegistry>,
 ) -> Result<SubmoduleUpdate, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let cancel = CancelToken::default();
+    if let Some(ref id) = op_id {
+        state.insert(id.clone(), cancel.clone());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.update_submodule_on_branch(Path::new(&sub_path), &options)
+        repo.update_submodule_on_branch_cancellable(Path::new(&sub_path), &options, &cancel)
             .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    if let Some(ref id) = op_id {
+        state.remove(id);
+    }
+    res.map_err(|e| e.to_string())?
 }
 
 /// 同步子仓库的 URL 配置(git submodule sync)。
@@ -929,6 +1094,14 @@ async fn repo_push_preview(path: String) -> Result<gitcore::PushPreview, String>
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Clone, Serialize)]
+struct OperationProgress<'a> {
+    #[serde(rename = "opId")]
+    op_id: &'a str,
+    #[serde(flatten)]
+    progress: Progress,
+}
+
 /// 流式推送:进度经 "push-progress" 事件推送,取消走 CancelRegistry。
 /// `force_with_lease` 为真时安全强制推送(仅当远端未被他人推进时才覆盖)。
 #[tauri::command]
@@ -941,12 +1114,18 @@ async fn repo_push_streaming(
 ) -> Result<gitcore::PushOutcome, String> {
     let cancel = CancelToken::default();
     state.insert(op_id.clone(), cancel.clone());
-
+    let progress_id = op_id.clone();
     let res =
         tauri::async_runtime::spawn_blocking(move || -> Result<gitcore::PushOutcome, String> {
             let repo = Repo::open(&path).map_err(|e| e.to_string())?;
             let mut on_progress = |p: Progress| {
-                let _ = app.emit("push-progress", p);
+                let _ = app.emit(
+                    "push-progress",
+                    OperationProgress {
+                        op_id: &progress_id,
+                        progress: p,
+                    },
+                );
             };
             repo.push_streaming(force_with_lease, &mut on_progress, &cancel)
                 .map_err(|e| e.to_string())
@@ -972,11 +1151,18 @@ async fn execute_update(
 ) -> Result<UpdateOutcome, String> {
     let cancel = CancelToken::default();
     state.insert(op_id.clone(), cancel.clone());
+    let progress_id = op_id.clone();
 
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<UpdateOutcome, String> {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let mut on_progress = |p: Progress| {
-            let _ = app.emit("update-progress", p);
+            let _ = app.emit(
+                "update-progress",
+                OperationProgress {
+                    op_id: &progress_id,
+                    progress: p,
+                },
+            );
         };
         repo.execute_update_streaming(&options, &mut on_progress, &cancel)
             .map_err(|e| e.to_string())
@@ -1131,29 +1317,21 @@ async fn open_conflict_window(
     path: String,
     initial_file: Option<String>,
 ) -> Result<(), String> {
+    // 串行化"查窗 + 建窗",消除快速双击并发建窗导致的 label 冲突。
+    let _open_guard = state.open_lock.lock().unwrap_or_else(|e| e.into_inner());
     let next = ConflictContext { path, initial_file };
-    // 上下文真变了才通知窗口重载:重载会重建 ConflictView,丢掉正在进行的合并取舍。
-    // 反复点主界面的「解决冲突」通常是同一个上下文,那种情况只聚焦、不重载。
-    let changed = {
-        let mut cur = state.0.lock().unwrap();
-        let changed = cur.as_ref() != Some(&next);
-        *cur = Some(next);
-        changed
-    };
     if let Some(w) = app.get_webview_window("conflict") {
-        if changed {
-            let _ = w.emit("conflict-context-changed", ());
-        }
+        let _ = w.unminimize();
+        let _ = w.show();
         let _ = w.set_focus();
+        // 不在此预先改写 current:若窗口有未写入取舍且用户取消切换,Rust 侧上下文不得漂移。
+        // 带负载通知窗口,由窗口决定静默探测或确认切换后调用 sync_conflict_context。
+        let _ = w.emit("conflict-context-changed", &next);
         return Ok(());
     }
-    // dev:Vite 提供 /conflict 路由;prod:静态资源协议无 SPA 回退,加载预渲染的 conflict.html。
-    let route = if cfg!(debug_assertions) {
-        "conflict"
-    } else {
-        "conflict.html"
-    };
-    WebviewWindowBuilder::new(&app, "conflict", WebviewUrl::App(route.into()))
+    *state.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+    // Tauri 自动查找 conflict.html,地址保留 /conflict 供 SvelteKit 路由匹配。
+    WebviewWindowBuilder::new(&app, "conflict", WebviewUrl::App("conflict".into()))
         .title("解决冲突")
         .transparent(true)
         .inner_size(1280.0, 820.0)
@@ -1164,10 +1342,21 @@ async fn open_conflict_window(
     Ok(())
 }
 
+/// 冲突窗口确认切换上下文后同步托管状态,避免取消确认时提前改写。
+#[tauri::command]
+fn sync_conflict_context(state: State<ConflictCtx>, path: String, initial_file: Option<String>) {
+    *state.current.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(ConflictContext { path, initial_file });
+}
+
 /// 冲突窗口取自身上下文(仓库路径 + 初始定位文件)。
 #[tauri::command]
 fn get_conflict_context(state: State<ConflictCtx>) -> Option<ConflictContext> {
-    state.0.lock().unwrap().clone()
+    state
+        .current
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// 整文件对齐三路 diff,供 WebStorm 式三栏合并编辑器渲染。
@@ -1469,10 +1658,14 @@ async fn repo_create_tag(
 }
 
 #[tauri::command]
-async fn repo_delete_tag(path: String, name: String) -> Result<(), String> {
+async fn repo_delete_tag(path: String, name: String, oid: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.delete_tag(&name).map_err(|e| e.to_string())
+        match oid {
+            Some(oid) => repo.delete_tag_checked(&name, &oid),
+            None => repo.delete_tag(&name),
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1560,17 +1753,22 @@ async fn repo_checkout_commit_autostash(
     .map_err(|e| e.to_string())?
 }
 
-/// 新建分支(仅创建,不切换)。start_point 为 None 时从当前 HEAD,Some 时从指定分支/提交。
+/// 新建分支。start_point 为 None 时从当前 HEAD，传入 switch 时一起切换。
 #[tauri::command]
 async fn repo_create_branch(
     path: String,
     name: String,
     start_point: Option<String>,
+    switch: Option<bool>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.create_branch(&name, start_point.as_deref())
-            .map_err(|e| e.to_string())
+        if switch.unwrap_or(false) {
+            repo.create_and_switch_branch(&name, start_point.as_deref())
+        } else {
+            repo.create_branch(&name, start_point.as_deref())
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1638,10 +1836,11 @@ async fn repo_merge_branch(
     path: String,
     branch: String,
     options: UpdateOptions,
+    no_ff: Option<bool>,
 ) -> Result<UpdateOutcome, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = Repo::open(&path).map_err(|e| e.to_string())?;
-        repo.merge_branch(&branch, &options)
+        repo.merge_branch_with_mode(&branch, &options, no_ff.unwrap_or(false))
             .map_err(|e| e.to_string())
     })
     .await
@@ -1823,6 +2022,7 @@ async fn repo_log_topology(
 #[tauri::command]
 async fn repo_log_merged(
     path: String,
+    roots: Option<Vec<gitcore::RepoConfig>>,
     max_count: usize,
     skip: Option<usize>,
     branch: Option<String>,
@@ -1831,7 +2031,6 @@ async fn repo_log_merged(
 ) -> Result<gitcore::MergedLog, String> {
     // 主仓 + 各子仓串行 fork git(2+2N 次);同步 command 跑在主线程会冻结 UI,故 spawn_blocking。
     tauri::async_runtime::spawn_blocking(move || {
-        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let opts = gitcore::LogOptions {
             max_count,
             skip: skip.unwrap_or(0),
@@ -1839,7 +2038,11 @@ async fn repo_log_merged(
             author,
             grep,
         };
-        repo.log_merged(&opts).map_err(|e| e.to_string())
+        match roots {
+            Some(roots) => gitcore::log_roots(&roots, &opts),
+            None => Repo::open(path).and_then(|repo| repo.log_merged(&opts)),
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1849,6 +2052,7 @@ async fn repo_log_merged(
 #[tauri::command]
 async fn repo_log_merged_topology(
     path: String,
+    roots: Option<Vec<gitcore::RepoConfig>>,
     max_count: usize,
     skip: Option<usize>,
     branch: Option<String>,
@@ -1857,7 +2061,6 @@ async fn repo_log_merged_topology(
 ) -> Result<gitcore::MergedGraphLog, String> {
     // 主仓 + 各子仓并行 fork git;同步 command 跑主线程会冻结 UI,故 spawn_blocking。
     tauri::async_runtime::spawn_blocking(move || {
-        let repo = Repo::open(&path).map_err(|e| e.to_string())?;
         let opts = gitcore::LogOptions {
             max_count,
             skip: skip.unwrap_or(0),
@@ -1865,8 +2068,11 @@ async fn repo_log_merged_topology(
             author,
             grep,
         };
-        repo.log_multi_root_topology(&opts)
-            .map_err(|e| e.to_string())
+        match roots {
+            Some(roots) => gitcore::log_roots_topology(&roots, &opts),
+            None => Repo::open(path).and_then(|repo| repo.log_multi_root_topology(&opts)),
+        }
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1953,6 +2159,9 @@ pub fn run() {
             if let Ok(dir) = app.path().app_log_dir() {
                 panic_log::install(dir);
             }
+            // 从 settings.json 恢复持久化的 AI Key（上次保存设置时写入）。
+            let (_, api_key) = AppSettings::load_file_with_key(app.handle());
+            app.state::<SessionApiKey>().replace(api_key);
             start_askpass(app.handle());
             Ok(())
         })
@@ -1961,12 +2170,18 @@ pub fn run() {
         .manage(ConflictCtx::default())
         .manage(SessionApiKey::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            glass::set_glass_regions,
+            #[cfg(target_os = "macos")]
+            glass::set_title_hidden,
             get_last_project,
             get_recent_projects,
             add_recent_project,
             remove_recent_project,
             get_settings,
             save_settings,
+            discover_project,
+            update_workspace_root,
             repo_status,
             repo_unstaged_diff,
             repo_staged_diff,
@@ -2008,6 +2223,7 @@ pub fn run() {
             read_conflict_segments,
             merge_regions_cmd,
             open_conflict_window,
+            sync_conflict_context,
             get_conflict_context,
             repo_conflict_state,
             resolve_conflict_keep,

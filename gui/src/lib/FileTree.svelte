@@ -118,15 +118,14 @@
   // 大目录截断:每个展开目录默认只渲染前 DIR_CHILD_CAP 个子项(文件夹+文件合计),
   // 超出显示"展开全部"按钮;点击后移除截断,后续不再截断该目录。
   const DIR_CHILD_CAP = 300;
-  let cappedDirs = $state(new Set<string>());
+  let uncappedDirs = $state(new Set<string>());
 
   function uncapDir(path: string) {
-    const next = new Set(cappedDirs);
-    next.delete(path);
-    cappedDirs = next;
+    uncappedDirs = new Set(uncappedDirs).add(path);
   }
 
   function onActivate(e: KeyboardEvent, fn: () => void) {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       fn();
@@ -151,7 +150,7 @@
     </div>
     <span class="caret">{open ? "▾" : "▸"}</span>
     <FileIcon isDir={true} isOpen={open} />
-    <span class="dname">{dir.name}</span>
+    <span class="dname" title={dir.path}>{dir.name}</span>
     <span class="count">{dir.allPaths.length}</span>
     <span class="actions">
       {#if kind === "unstaged"}
@@ -188,7 +187,7 @@
   </div>
   {#if open}
     {@const allKids = dir.dirs.length + dir.files.length}
-    {@const capped = !cappedDirs.has(dir.path) && allKids > DIR_CHILD_CAP}
+    {@const capped = !uncappedDirs.has(dir.path) && allKids > DIR_CHILD_CAP}
     {#each dir.dirs as d, ki (d.path)}
       {#if !capped || ki < DIR_CHILD_CAP}
         {@render treeDir(d, depth + 1)}
@@ -227,7 +226,7 @@
       {/each}
     </div>
     <FileIcon name={node.name} />
-    <span class="fname">{node.name}</span>
+    <span class="fname" title={node.file.path}>{node.name}</span>
     <span class="actions">
       {#if moveTargets && onMove && clOf}
         <select
@@ -320,7 +319,7 @@
     background: var(--bg-hover, rgba(255, 255, 255, 0.05));
   }
   .file-row.selected {
-    background: var(--bg-elevated, rgba(88, 166, 255, 0.15));
+    background: var(--bg-elevated, rgba(var(--cyan-rgb), 0.15));
   }
   .file-row.selected::before {
     content: "";
@@ -329,7 +328,7 @@
     top: 4px;
     bottom: 4px;
     width: 3px;
-    background: var(--accent-cyan, #58a6ff);
+    background: var(--accent-cyan);
     border-radius: 0 2px 2px 0;
   }
 
@@ -439,23 +438,23 @@
   }
   .stage {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
   .stage:hover {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
   }
   .unstage {
     color: var(--accent-gold);
-    border-color: rgba(227, 179, 65, 0.25);
+    border-color: rgba(var(--gold-rgb), 0.25);
   }
   .unstage:hover {
-    background: rgba(227, 179, 65, 0.1);
+    background: rgba(var(--gold-rgb), 0.1);
   }
   .discard {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
   .discard:hover {
-    background: rgba(247, 120, 139, 0.1);
+    background: rgba(var(--error-rgb), 0.1);
   }
 </style>

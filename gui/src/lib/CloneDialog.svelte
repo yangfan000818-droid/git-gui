@@ -83,7 +83,9 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !cloning) onClose();
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    if (!cloning) onClose();
   }
 </script>
 
@@ -287,8 +289,8 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   .clone-error {
-    background: rgba(247, 120, 139, 0.12);
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 4px;
     color: var(--color-error);
     font-size: 12px;
@@ -308,7 +310,7 @@
   .progress-bar-fill {
     position: absolute;
     inset: 0 auto 0 0;
-    background: rgba(88, 166, 255, 0.3);
+    background: rgba(var(--cyan-rgb), 0.3);
     transition: width 0.2s;
   }
   .progress-text {
@@ -327,7 +329,7 @@
   }
   .btn-primary {
     background: var(--accent-cyan);
-    border: 1px solid #58a6ff;
+    border: 1px solid var(--cyan-strong);
     border-radius: 6px;
     color: var(--text-primary);
     cursor: pointer;
@@ -335,7 +337,7 @@
     padding: 7px 18px;
   }
   .btn-primary:hover:not(:disabled) {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
   .btn-primary:disabled {
     opacity: 0.5;

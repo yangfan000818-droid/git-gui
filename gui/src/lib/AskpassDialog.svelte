@@ -163,7 +163,7 @@
     background: var(--bg-hover);
   }
   .ap-btn-primary {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
     color: var(--accent-neon);
   }

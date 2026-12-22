@@ -1,0 +1,1875 @@
+/* ═══════════════════════════════════════════════════════════════════
+   赛博全息 HUD 透明主题 — 所有规则严格限定在 body[data-theme="transparent"]
+   仅使用 GPU 合成属性动效（transform / opacity / background-position），
+   并服从 data-animations / data-scanline / data-glow 开关。
+   ═══════════════════════════════════════════════════════════════════ */
+
+@property --cyber-spot {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+html body[data-theme="transparent"] {
+  --cyber-cyan: #00f0ff;
+  --cyber-pink: #ff2a85;
+  --cyber-green: #00ff9f;
+  --cyber-amber: #fcee0a;
+  --cyber-purple: #b026ff;
+  --cyber-ink: #050a16;
+  --cyber-cut-sm: 6px;
+  --cyber-cut-md: 10px;
+  --cyber-cut-lg: 16px;
+  --cyber-cut: var(--cyber-cut-md);
+  --cyber-line: color-mix(in srgb, var(--cyber-cyan) 62%, transparent);
+  --cyber-line-strong: color-mix(in srgb, var(--cyber-cyan) 86%, white);
+  --cyber-panel-alpha: calc(var(--window-bg-alpha, 0.7) * 0.72);
+  --cyber-panel-bg: rgba(6, 14, 28, var(--cyber-panel-alpha));
+  --cyber-glow-sm: 0 0 6px
+    color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+  --cyber-glow-lg: 0 0 18px
+    color-mix(in srgb, var(--cyber-cyan) 26%, transparent);
+  --cyber-text-glow: 0 0 6px
+    color-mix(in srgb, var(--cyber-cyan) 42%, transparent);
+  --cyber-font:
+    "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+    monospace;
+  --cyber-corners:
+    linear-gradient(
+      to bottom right,
+      transparent calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% + 1.7px),
+      transparent calc(50% + 1.7px)
+    ),
+    linear-gradient(
+      to bottom left,
+      transparent calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% + 1.7px),
+      transparent calc(50% + 1.7px)
+    ),
+    linear-gradient(
+      to top right,
+      transparent calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% + 1.7px),
+      transparent calc(50% + 1.7px)
+    ),
+    linear-gradient(
+      to top left,
+      transparent calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% - 1.7px),
+      var(--cyber-line-strong) calc(50% + 1.7px),
+      transparent calc(50% + 1.7px)
+    );
+
+  --cyber-scanline: repeating-linear-gradient(
+    0deg,
+    rgba(0, 240, 255, 0) 0 3px,
+    rgba(0, 240, 255, 0.03) 3px 4px
+  );
+  font-family: var(--cyber-font);
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  text-shadow: none;
+}
+
+html body[data-theme="transparent"] :is(button, input, textarea, select) {
+  font-family: var(--cyber-font);
+}
+
+/* ── 发光强度服从 data-glow ── */
+html body[data-theme="transparent"][data-glow="subtle"] {
+  --cyber-glow-sm: 0 0 3px
+    color-mix(in srgb, var(--cyber-cyan) 20%, transparent);
+  --cyber-glow-lg: 0 0 10px
+    color-mix(in srgb, var(--cyber-cyan) 16%, transparent);
+  --cyber-text-glow: 0 0 4px
+    color-mix(in srgb, var(--cyber-cyan) 26%, transparent);
+}
+html body[data-theme="transparent"][data-glow="strong"] {
+  --cyber-glow-sm: 0 0 10px
+    color-mix(in srgb, var(--cyber-cyan) 55%, transparent);
+  --cyber-glow-lg: 0 0 28px
+    color-mix(in srgb, var(--cyber-cyan) 42%, transparent);
+  --cyber-text-glow: 0 0 10px
+    color-mix(in srgb, var(--cyber-cyan) 62%, transparent);
+}
+html body[data-theme="transparent"][data-glow="off"] {
+  --cyber-glow-sm: none;
+  --cyber-glow-lg: none;
+  --cyber-text-glow: none;
+}
+
+/* ── 关闭全屏扫描线，避免在全透明 WKWebView 区域产生发黑横纹（改为仅绘制在深色玻璃面板内）── */
+html body[data-theme="transparent"]::after {
+  display: none !important;
+}
+html body[data-theme="transparent"][data-scanline="false"] {
+  --cyber-scanline: linear-gradient(transparent, transparent);
+}
+
+/* ── 赛博细霓虹滚动条 ── */
+html body[data-theme="transparent"] ::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+html body[data-theme="transparent"] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+html body[data-theme="transparent"] ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+html body[data-theme="transparent"] ::-webkit-scrollbar-thumb {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--cyber-cyan) 55%, transparent),
+    color-mix(in srgb, var(--cyber-pink) 45%, transparent)
+  );
+  border-radius: 2px;
+  box-shadow: var(--cyber-glow-sm);
+}
+html body[data-theme="transparent"] ::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, var(--cyber-cyan), var(--cyber-pink));
+  box-shadow: var(--cyber-glow-lg);
+}
+html body[data-theme="transparent"] * {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--cyber-cyan) 55%, transparent)
+    transparent;
+}
+
+/* ── HUD 字体细节：标题/标签宽字距 + tabular-nums ── */
+html body[data-theme="transparent"]
+  :is(
+    h1,
+    h2,
+    h3,
+    .logo,
+    .zone-title,
+    .list-title,
+    .repo-title,
+    .repo-branch,
+    .meta-label,
+    .bp-group-label,
+    .cf-title,
+    .st-header h3,
+    .bd-title,
+    .zone-badge,
+    .badge
+  ) {
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   2A. 融合指挥桥顶栏
+   ═══════════════════════════════════════════════════════════════════ */
+
+html body[data-theme="transparent"] main > .titlebar-drag-region {
+  display: none;
+}
+
+html body[data-theme="transparent"] .command-deck {
+  order: -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 6px 14px;
+  box-sizing: border-box;
+  position: relative;
+  z-index: 20;
+  flex-shrink: 0;
+  background:
+    var(--cyber-scanline),
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--cyber-cyan) 12%, transparent),
+      transparent 28%,
+      transparent 72%,
+      color-mix(in srgb, var(--cyber-pink) 12%, transparent)
+    ),
+    rgba(5, 11, 24, calc(0.62 + var(--window-bg-alpha, 0.7) * 0.28));
+  border-bottom: 1px solid color-mix(in srgb, var(--cyber-cyan) 34%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 18%, transparent),
+    0 6px 24px rgba(0, 0, 0, 0.28);
+}
+html body[data-theme="transparent"][data-titlebar-overlay] .command-deck {
+  padding-left: 78px;
+}
+html body[data-theme="transparent"] .command-deck > .topbar {
+  display: contents;
+}
+html body[data-theme="transparent"] .command-deck > .topbar::before {
+  display: none;
+}
+html body[data-theme="transparent"] .command-deck::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--cyber-cyan),
+    var(--cyber-pink),
+    transparent
+  );
+  opacity: 0.5;
+  pointer-events: none;
+}
+html body[data-theme="transparent"] .command-deck.cyber-busy::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--cyber-cyan) 22%,
+    var(--cyber-pink) 42%,
+    var(--cyber-green) 62%,
+    transparent 82%
+  );
+  background-size: 220% 100%;
+  opacity: 1;
+  box-shadow: var(--cyber-glow-sm);
+  animation: cyber-beam 1.4s linear infinite;
+}
+
+html body[data-theme="transparent"] .command-deck .logo {
+  order: 1;
+  position: relative;
+  flex-shrink: 0;
+  font-family: var(--cyber-font);
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  background: linear-gradient(135deg, var(--cyber-cyan), var(--cyber-pink));
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--cyber-cyan) 35%, transparent));
+}
+html body[data-theme="transparent"] .command-deck .logo::after {
+  content: "GitSail";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  color: var(--cyber-cyan);
+  -webkit-text-fill-color: var(--cyber-cyan);
+  background: none;
+  mix-blend-mode: screen;
+}
+html body[data-theme="transparent"] .command-deck .logo:hover::after,
+html body[data-theme="transparent"] .command-deck .logo.logo-glitch::after {
+  animation: cyber-glitch 150ms steps(2, end) 1;
+}
+
+html body[data-theme="transparent"] .command-deck .path-bar {
+  order: 2;
+  flex: 1 1 100px;
+  min-width: 0;
+  gap: 6px;
+}
+html body[data-theme="transparent"] .command-deck .path-bar .current-path,
+html body[data-theme="transparent"] .command-deck .path-bar .current-path-empty {
+  --cyber-cut: 6px;
+  max-width: 240px;
+  background-color: rgba(
+    5,
+    12,
+    26,
+    calc(0.68 + var(--window-bg-alpha, 0.7) * 0.24)
+  ) !important;
+  background-image: var(--cyber-corners) !important;
+  background-size: var(--cyber-cut) var(--cyber-cut) !important;
+  background-position: left top, right top, left bottom, right bottom !important;
+  background-repeat: no-repeat !important;
+  background-origin: border-box !important;
+  background-clip: border-box !important;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 30%, transparent) !important;
+  border-radius: 0 !important;
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  );
+  color: var(--text-primary) !important;
+  text-shadow: none;
+}
+html body[data-theme="transparent"] .command-deck .path-bar .current-path:hover:not(:disabled) {
+  border-color: var(--cyber-cyan) !important;
+  box-shadow: var(--cyber-glow-sm) !important;
+}
+html body[data-theme="transparent"] .command-deck .btn-refresh {
+  border-color: color-mix(in srgb, var(--cyber-cyan) 35%, transparent) !important;
+  color: var(--cyber-cyan) !important;
+}
+html body[data-theme="transparent"] .command-deck .remote-actions {
+  order: 4;
+  margin-left: 0;
+  gap: 6px;
+}
+html body[data-theme="transparent"] .command-deck .btn-settings {
+  order: 5;
+  margin-left: 0;
+  color: var(--cyber-cyan);
+}
+html body[data-theme="transparent"] .command-deck .btn-settings:hover {
+  color: var(--cyber-cyan);
+  background: color-mix(in srgb, var(--cyber-cyan) 12%, transparent);
+  text-shadow: var(--cyber-text-glow);
+}
+
+/* 融合进指挥桥中控区的 Changes / History 战术胶囊 */
+html body[data-theme="transparent"] .command-deck .tab-bar {
+  order: 3;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px 2px 2px;
+  background-color: rgba(
+    5,
+    11,
+    24,
+    calc(0.72 + var(--window-bg-alpha, 0.7) * 0.2)
+  );
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 55%, transparent);
+  border-radius: 0;
+  box-shadow:
+    inset 0 0 12px color-mix(in srgb, var(--cyber-cyan) 10%, transparent),
+    var(--cyber-glow-sm);
+  clip-path: polygon(
+    6px 0,
+    calc(100% - 6px) 0,
+    100% 6px,
+    100% calc(100% - 6px),
+    calc(100% - 6px) 100%,
+    6px 100%,
+    0 calc(100% - 6px),
+    0 6px
+  );
+  --cyber-cut: 6px;
+  background-image: var(--cyber-corners) !important;
+  background-size: var(--cyber-cut) var(--cyber-cut) !important;
+  background-position: left top, right top, left bottom, right bottom !important;
+  background-repeat: no-repeat !important;
+  background-origin: border-box !important;
+  background-clip: border-box !important;
+}
+html body[data-theme="transparent"] .command-deck .tab-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  padding: 5px 14px;
+  font-size: var(--fs-sm, 12px);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-shadow: none;
+  clip-path: polygon(
+    5px 0,
+    calc(100% - 5px) 0,
+    100% 5px,
+    100% calc(100% - 5px),
+    calc(100% - 5px) 100%,
+    5px 100%,
+    0 calc(100% - 5px),
+    0 5px
+  );
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+}
+html body[data-theme="transparent"] .command-deck .tab-btn:hover {
+  color: var(--text-primary);
+  background-color: color-mix(in srgb, var(--cyber-cyan) 10%, transparent);
+}
+html body[data-theme="transparent"] .command-deck .tab-btn.tab-active {
+  color: #031018;
+  border-bottom-color: transparent;
+  background: linear-gradient(
+    135deg,
+    var(--cyber-cyan),
+    color-mix(in srgb, var(--cyber-cyan) 65%, var(--cyber-pink))
+  );
+  text-shadow: none;
+  box-shadow: var(--cyber-glow-sm);
+}
+html body[data-theme="transparent"] .command-deck .root-picker {
+  margin-left: 4px;
+  padding-left: 8px;
+  gap: 6px;
+  border-left: 1px solid color-mix(in srgb, var(--cyber-cyan) 34%, transparent);
+  color: #d4e8fb;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+html body[data-theme="transparent"] .command-deck .tab-branch-btn {
+  margin-left: 4px;
+  padding: 3px 6px;
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .command-deck .tab-branch-btn .repo-branch {
+  max-width: 110px;
+}
+html body[data-theme="transparent"] .command-deck .root-picker select {
+  max-width: 150px;
+  min-width: 0;
+  background: rgba(5, 12, 26, 0.85);
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 48%, transparent);
+  color: #f4f9ff;
+  border-radius: 0;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+/* 960px 最小宽度 + 多仓 workspace 时优雅收缩，不溢出 */
+@media (max-width: 1080px) {
+  html body[data-theme="transparent"] .command-deck {
+    gap: 6px;
+    padding-right: 8px;
+  }
+  html body[data-theme="transparent"] .command-deck .logo {
+    font-size: var(--fs-sm, 12px);
+    letter-spacing: 0.08em;
+  }
+  html body[data-theme="transparent"] .command-deck .path-bar .current-path,
+  html body[data-theme="transparent"] .command-deck .path-bar .current-path-empty {
+    max-width: 150px;
+    padding: 4px 8px !important;
+  }
+  html body[data-theme="transparent"] .command-deck .remote-actions {
+    gap: 4px;
+  }
+  html body[data-theme="transparent"] .command-deck .btn-remote {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  html body[data-theme="transparent"] .command-deck .tab-btn {
+    padding: 4px 10px;
+    font-size: 11px;
+  }
+  html body[data-theme="transparent"] .command-deck .root-picker {
+    font-size: 10px;
+  }
+  html body[data-theme="transparent"] .command-deck .root-picker select {
+    max-width: 100px;
+    padding: 2px 4px;
+    font-size: 10px;
+  }
+  html body[data-theme="transparent"] .command-deck .tab-branch-btn {
+    margin-left: 2px;
+    padding: 2px 5px;
+  }
+  html body[data-theme="transparent"]
+    .command-deck
+    .tab-branch-btn
+    .repo-branch {
+    max-width: 76px;
+    font-size: 10px;
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   2A. 浮空全息玻璃舱 + 可拖拽分栏
+   ═══════════════════════════════════════════════════════════════════ */
+
+html body[data-theme="transparent"] .split {
+  box-sizing: border-box;
+  gap: 0;
+  padding: 10px;
+  position: relative;
+}
+html body[data-theme="transparent"]
+  :is(.file-list, .diff-view, .commit-list, .detail-view) {
+  position: relative;
+  background: var(--cyber-panel-bg);
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 28%, transparent);
+  border-radius: 0;
+  box-sizing: border-box;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 14%, transparent);
+  /* 精密四角 HUD 取景角标（空画布不叠低透明光斑与外阴影，避免 WKWebView 透明量化发黑） */
+  background-image:
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong));
+  background-position:
+    left top,
+    left top,
+    right top,
+    right top,
+    left bottom,
+    left bottom,
+    right bottom,
+    right bottom;
+  background-size:
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px;
+  background-repeat: no-repeat;
+}
+html body[data-theme="transparent"] :is(.file-list, .commit-list) {
+  background-color: rgba(
+    5,
+    11,
+    24,
+    calc(0.32 + var(--window-bg-alpha, 0.7) * 0.48)
+  );
+  border-right: 1px solid color-mix(in srgb, var(--cyber-cyan) 28%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 14%, transparent),
+    0 10px 30px rgba(0, 0, 0, 0.26);
+  /* 深色玻璃列表舱：8 层四角取景角标 + 第 9 层全息指针光斑 + 第 10 层局部扫描线 */
+  --cyber-spot: 0;
+  background-image:
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)),
+    radial-gradient(
+      280px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(0, 240, 255, calc(var(--cyber-spot) * 0.13)),
+      rgba(255, 42, 133, calc(var(--cyber-spot) * 0.05)) 42%,
+      rgba(0, 240, 255, 0) 72%
+    ),
+    var(--cyber-scanline);
+  background-position:
+    left top,
+    left top,
+    right top,
+    right top,
+    left bottom,
+    left bottom,
+    right bottom,
+    right bottom,
+    0 0,
+    0 0;
+  background-size:
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px,
+    14px 1px,
+    1px 14px,
+    100% 100%,
+    100% 100%;
+  transition: --cyber-spot 0.24s ease;
+}
+html body[data-theme="transparent"] :is(.file-list, .commit-list):hover {
+  --cyber-spot: 1;
+}
+html body[data-theme="transparent"] .file-list,
+html body[data-theme="transparent"] .diff-view,
+html body[data-theme="transparent"] .commit-list,
+html body[data-theme="transparent"] .detail-view,
+html body[data-theme="transparent"] .diff-path,
+html body[data-theme="transparent"] .dname,
+html body[data-theme="transparent"] .fname,
+html body[data-theme="transparent"] .log-msg,
+html body[data-theme="transparent"] .commit-title {
+  text-shadow: none;
+}
+html body[data-theme="transparent"] .zone-title {
+  background: rgba(5, 12, 26, calc(0.68 + var(--window-bg-alpha, 0.7) * 0.24));
+  border-bottom: 1px solid color-mix(in srgb, var(--cyber-cyan) 16%, transparent);
+}
+html body[data-theme="transparent"]
+  :is(.diff-view > .placeholder, main > .hint) {
+  --cyber-cut: 6px;
+  width: fit-content;
+  margin: 48px auto 0;
+  padding: 10px 22px;
+  background-color: rgba(5, 12, 26, 0.72);
+  background-image: var(--cyber-corners);
+  background-size: var(--cyber-cut) var(--cyber-cut);
+  background-position: left top, right top, left bottom, right bottom;
+  background-repeat: no-repeat;
+  background-origin: border-box;
+  background-clip: border-box;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  );
+  color: #d4e8fb;
+  letter-spacing: 0.06em;
+  text-shadow: none;
+}
+html body[data-theme="transparent"] .diff-view > .placeholder.diff-empty-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 分栏手柄：透明主题下置于两浮空舱间隙中 */
+html body[data-theme="transparent"] .split-handle {
+  flex: 0 0 10px;
+  width: 10px;
+}
+html body[data-theme="transparent"] .split-handle::before {
+  left: 0;
+  width: 10px;
+}
+html body[data-theme="transparent"] .split-handle::after {
+  left: 4px;
+  width: 2px;
+  background: color-mix(in srgb, var(--cyber-cyan) 20%, transparent);
+  box-shadow: none;
+}
+html body[data-theme="transparent"] .split-handle:hover::after,
+html body[data-theme="transparent"] .split-handle:focus-visible::after,
+html body[data-theme="transparent"].split-resizing .split-handle::after {
+  background: var(--cyber-cyan);
+  box-shadow: var(--cyber-glow-sm);
+}
+/* 居中可见抓手纹路 */
+html body[data-theme="transparent"] .split-grip {
+  width: 3px;
+  height: 34px;
+  opacity: 0.78;
+  background: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--cyber-cyan) 78%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+  box-shadow: var(--cyber-glow-sm);
+}
+html body[data-theme="transparent"] .split-handle:hover .split-grip,
+html body[data-theme="transparent"] .split-handle:focus-visible .split-grip,
+html body[data-theme="transparent"].split-resizing .split-grip {
+  opacity: 1;
+  box-shadow: var(--cyber-glow-lg);
+}
+/* 未选中提交铺满面板时去掉多余右边框 */
+html body[data-theme="transparent"] .commit-list.expanded {
+  border-right: none;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 14%, transparent),
+    0 10px 30px rgba(0, 0, 0, 0.26);
+}
+
+/* 提交控制台 */
+html body[data-theme="transparent"] .commit-area {
+  margin: 8px 10px 10px;
+  padding: 12px 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 30%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--cyber-cyan) 55%, transparent);
+  background: rgba(5, 12, 26, calc(0.68 + var(--window-bg-alpha, 0.7) * 0.22));
+  /* 仅右上 12px 斜切边描边（与 clip-path 的右上切角严格对齐） */
+  background-image: linear-gradient(
+    to bottom left,
+    transparent calc(50% - 1.7px),
+    var(--cyber-line-strong) calc(50% - 1.7px),
+    var(--cyber-line-strong) calc(50% + 1.7px),
+    transparent calc(50% + 1.7px)
+  );
+  background-size: 12px 12px;
+  background-position: right top;
+  background-repeat: no-repeat;
+  background-origin: border-box;
+  background-clip: border-box;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 42%, transparent),
+    0 -8px 24px rgba(0, 0, 0, 0.24);
+  clip-path: polygon(
+    0 0,
+    calc(100% - 12px) 0,
+    100% 12px,
+    100% 100%,
+    0 100%
+  );
+}
+html body[data-theme="transparent"] .commit-area::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--cyber-cyan),
+    var(--cyber-pink),
+    transparent
+  );
+  opacity: 0.85;
+}
+html body[data-theme="transparent"] .commit-area textarea {
+  --cyber-cut: 6px;
+  background: rgba(4, 9, 20, calc(0.74 + var(--window-bg-alpha, 0.7) * 0.2));
+  background-image: var(--cyber-corners);
+  background-size: var(--cyber-cut) var(--cyber-cut);
+  background-position: left top, right top, left bottom, right bottom;
+  background-repeat: no-repeat;
+  background-origin: border-box;
+  background-clip: border-box;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 30%, transparent);
+  border-radius: 0;
+  color: var(--text-primary);
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  );
+}
+html body[data-theme="transparent"] .commit-area textarea:focus {
+  border-color: var(--cyber-cyan);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cyber-cyan) 16%, transparent);
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   2A. 窗口 / 冲突窗口 HUD 外框
+   ═══════════════════════════════════════════════════════════════════ */
+
+html body[data-theme="transparent"] main::after,
+html body[data-theme="transparent"] .conflict-window::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 32%, transparent);
+  border-top-color: color-mix(in srgb, var(--cyber-cyan) 48%, transparent);
+  border-left-color: color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+  border-right-color: color-mix(in srgb, var(--cyber-pink) 30%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--cyber-pink) 24%, transparent);
+  border-radius: 16px;
+  pointer-events: none;
+  z-index: 100000;
+  background:
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)) left 8px
+      bottom 8px / 18px 2px no-repeat,
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)) left 8px
+      bottom 8px / 2px 18px no-repeat,
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)) right 8px
+      bottom 8px / 18px 2px no-repeat,
+    linear-gradient(var(--cyber-line-strong), var(--cyber-line-strong)) right 8px
+      bottom 8px / 2px 18px no-repeat;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cyber-pink) 10%, transparent);
+}
+
+html body[data-theme="transparent"] .conflict-window {
+  padding: 0 10px 10px;
+  gap: 10px;
+  background: rgba(5, 10, 22, calc(var(--window-bg-alpha, 0.7) * 0.55));
+  font-family: var(--cyber-font);
+}
+html body[data-theme="transparent"] .conflict-window > .titlebar-drag-region {
+  flex: 0 0 42px;
+  margin: 0 -10px;
+  position: relative;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--cyber-cyan) 34%, transparent);
+  background:
+    var(--cyber-scanline),
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--cyber-cyan) 12%, transparent),
+      transparent 28%,
+      transparent 72%,
+      color-mix(in srgb, var(--cyber-pink) 12%, transparent)
+    ),
+    rgba(5, 11, 24, calc(0.62 + var(--window-bg-alpha, 0.7) * 0.28));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 18%, transparent),
+    0 6px 24px rgba(0, 0, 0, 0.28);
+}
+html body[data-theme="transparent"]
+  .conflict-window
+  > .titlebar-drag-region::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--cyber-cyan),
+    var(--cyber-pink),
+    transparent
+  );
+  opacity: 0.5;
+  pointer-events: none;
+}
+html
+  body[data-titlebar-overlay][data-theme="transparent"]
+  .conflict-window
+  > .titlebar-drag-region {
+  padding-left: 78px;
+}
+html body[data-theme="transparent"] .conflict-window > .titlebar-drag-region::after {
+  content: "GITSAIL // CONFLICT HUD";
+  position: absolute;
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: color-mix(in srgb, var(--cyber-cyan) 65%, transparent);
+  pointer-events: none;
+}
+html body[data-theme="transparent"] .conflict-view {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 24%, transparent);
+  background: var(--cyber-panel-bg);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--cyber-cyan) 12%, transparent),
+    0 10px 30px rgba(0, 0, 0, 0.26);
+}
+html body[data-theme="transparent"] .cw-error,
+html body[data-theme="transparent"] .cw-notice,
+html body[data-theme="transparent"] .cw-stale {
+  border-radius: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   3A. 45° 斜切角（含霓虹轮廓线，不因 clip-path 缺边）
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* 弹窗主框 / 下拉菜单 / Toast：切角与 --glass-chamfer 严格一致 */
+html body[data-theme="transparent"]
+  :is(
+    [role="dialog"] > :first-child,
+    .update-overlay > :first-child,
+    .more-menu,
+    details[open] > .root-menu,
+    .toast
+  ) {
+  --cyber-cut: 10px;
+  --glass-chamfer: 10px;
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  ) !important;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 55%, transparent) !important;
+  background-image: var(--cyber-corners) !important;
+  background-size: var(--cyber-cut) var(--cyber-cut) !important;
+  background-position: left top, right top, left bottom, right bottom !important;
+  background-repeat: no-repeat !important;
+  background-origin: border-box !important;
+  background-clip: border-box !important;
+}
+html body[data-theme="transparent"]
+  :is([role="dialog"] > :first-child, .update-overlay > :first-child) {
+  --cyber-cut: 16px;
+  --glass-chamfer: 16px;
+}
+
+/* 主按钮 / Tab 胶囊 / 区域徽章 / 仓库卡片 / 冲突横幅 / Toast */
+html body[data-theme="transparent"]
+  :is(
+    .btn-commit,
+    .btn-remote,
+    .btn-refresh,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .bp-create-btn,
+    .bp-fetch,
+    .ub-install,
+    .btn-browse,
+    .btn-clone,
+    .btn-primary,
+    .btn-danger,
+    .btn-plain,
+    .btn-act-merge,
+    .cw-stale-btn,
+    .btn-action,
+    .btn-reset-confirm,
+    .btn-tag-confirm,
+    .btn-copy,
+    .cl-commit-btn,
+    .sub-btn,
+    .toast-action,
+    .btn-ai-all,
+    .ai-gen,
+    .history-btn,
+    .detail-close-btn,
+    .diff-empty-close,
+    .btn-act,
+    .project-btn,
+    .bp-btn,
+    .btn-remove,
+    .btn-load-more,
+    .root-picker summary,
+    .zone-badge,
+    .badge,
+    .repo-group,
+    .conflict-banner,
+    .theme-card
+  ) {
+  --cyber-cut: var(--cyber-cut-sm);
+  position: relative;
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  ) !important;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 52%, transparent) !important;
+  border-radius: 0 !important;
+  background-image: var(--cyber-corners) !important;
+  background-size: var(--cyber-cut) var(--cyber-cut) !important;
+  background-position: left top, right top, left bottom, right bottom !important;
+  background-repeat: no-repeat !important;
+  background-origin: border-box !important;
+  background-clip: border-box !important;
+}
+html body[data-theme="transparent"] :is(.zone-badge, .badge) {
+  --cyber-cut: 5px;
+  background-color: color-mix(in srgb, var(--cyber-cyan) 10%, transparent) !important;
+  color: var(--cyber-cyan) !important;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 55%, transparent) !important;
+}
+html body[data-theme="transparent"] .repo-group {
+  --cyber-cut: var(--cyber-cut-md);
+  background-color: rgba(
+    5,
+    12,
+    26,
+    calc(0.58 + var(--window-bg-alpha, 0.7) * 0.28)
+  ) !important;
+}
+html body[data-theme="transparent"] .repo-grouphead {
+  background: rgba(4, 9, 20, calc(0.68 + var(--window-bg-alpha, 0.7) * 0.22));
+}
+html body[data-theme="transparent"] .repo-branch-btn {
+  background: rgba(4, 10, 22, 0.82);
+  border-color: color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+}
+html body[data-theme="transparent"] .cl-add-btn {
+  background: rgba(5, 12, 26, 0.56);
+  color: #b8d4ee;
+}
+html body[data-theme="transparent"] .conflict-banner {
+  --cyber-cut: var(--cyber-cut-md);
+  border-color: color-mix(in srgb, var(--cyber-pink) 55%, transparent) !important;
+  background-color: color-mix(
+    in srgb,
+    var(--cyber-pink) 12%,
+    rgba(5, 12, 26, calc(0.62 + var(--window-bg-alpha, 0.7) * 0.25))
+  ) !important;
+}
+html body[data-theme="transparent"] .theme-card {
+  --cyber-cut: var(--cyber-cut-md);
+  background-color: rgba(
+    6,
+    14,
+    28,
+    calc(0.45 + var(--window-bg-alpha, 0.7) * 0.35)
+  ) !important;
+}
+html body[data-theme="transparent"] .theme-card.theme-active {
+  border-color: var(--cyber-cyan) !important;
+  background-color: color-mix(in srgb, var(--cyber-cyan) 14%, transparent) !important;
+  box-shadow: var(--cyber-glow-sm);
+}
+
+/* 主按钮基础填充 */
+html body[data-theme="transparent"]
+  :is(
+    .btn-commit,
+    .btn-remote,
+    .btn-refresh,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .bp-create-btn,
+    .bp-fetch,
+    .ub-install,
+    .btn-browse,
+    .btn-clone,
+    .btn-primary,
+    .btn-danger,
+    .btn-plain,
+    .btn-act-merge,
+    .cw-stale-btn,
+    .btn-action,
+    .btn-reset-confirm,
+    .btn-tag-confirm,
+    .btn-copy,
+    .cl-commit-btn,
+    .sub-btn,
+    .toast-action,
+    .btn-ai-all,
+    .ai-gen,
+    .history-btn,
+    .detail-close-btn,
+    .diff-empty-close,
+    .btn-act,
+    .project-btn,
+    .bp-btn,
+    .btn-remove,
+    .btn-load-more,
+    .root-picker summary
+  ) {
+  background-color: rgba(
+    5,
+    12,
+    26,
+    calc(0.72 + var(--window-bg-alpha, 0.7) * 0.2)
+  ) !important;
+  color: var(--text-primary);
+  text-shadow: none;
+}
+html body[data-theme="transparent"]
+  :is(.sub-btn, .btn-remote, .btn-commit, .cl-add-btn):disabled {
+  opacity: 0.62;
+  color: #9bb8d4;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 26%, transparent) !important;
+  background-color: rgba(5, 12, 26, 0.62) !important;
+}
+html body[data-theme="transparent"]
+  :is(.btn-commit, .cb-resolve, .st-save, .btn-primary, .btn-act-merge, .btn-browse) {
+  background-color: color-mix(
+    in srgb,
+    var(--cyber-green) 16%,
+    rgba(5, 12, 26, calc(var(--window-bg-alpha, 0.7) * 0.5))
+  ) !important;
+  color: var(--cyber-green) !important;
+  border-color: color-mix(in srgb, var(--cyber-green) 65%, transparent) !important;
+}
+/* 主按钮悬停斜向激光扫光（独立 ::before + GPU transform，避免角标随 background-position 漂移） */
+html body[data-theme="transparent"]
+  :is(
+    .btn-remote,
+    .cb-btn,
+    .st-save,
+    .bp-create-btn,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .btn-plain,
+    .btn-danger,
+    .st-cancel,
+    .cw-stale-btn,
+    .btn-refresh
+  )::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 48%;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 240, 255, 0),
+    rgba(0, 240, 255, 0.24) 45%,
+    rgba(255, 255, 255, 0.22) 55%,
+    rgba(0, 240, 255, 0)
+  );
+  transform: translateX(-180%) skewX(-24deg);
+  transition: none;
+}
+html body[data-theme="transparent"]
+  :is(
+    .btn-remote,
+    .cb-btn,
+    .st-save,
+    .bp-create-btn,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .btn-plain,
+    .btn-danger,
+    .st-cancel,
+    .cw-stale-btn,
+    .btn-refresh
+  ):hover:not(:disabled)::before {
+  transform: translateX(340%) skewX(-24deg);
+  transition: transform 0.55s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html body[data-theme="transparent"]
+  :is(
+    .btn-commit,
+    .btn-remote,
+    .cb-btn,
+    .st-save,
+    .bp-create-btn,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .btn-plain,
+    .btn-danger,
+    .st-cancel,
+    .cw-stale-btn,
+    .btn-refresh
+  ) {
+  transition:
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+html body[data-theme="transparent"]
+  :is(
+    .btn-commit,
+    .btn-remote,
+    .cb-btn,
+    .st-save,
+    .bp-create-btn,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .btn-plain,
+    .btn-danger,
+    .st-cancel,
+    .cw-stale-btn,
+    .btn-refresh
+  ):hover:not(:disabled) {
+  background-color: color-mix(
+    in srgb,
+    var(--cyber-cyan) 22%,
+    rgba(5, 12, 26, 0.8)
+  ) !important;
+  color: #e8fcff !important;
+  border-color: var(--cyber-cyan) !important;
+  box-shadow: var(--cyber-glow-sm);
+}
+/* 主绿色按钮悬停：放在通用规则之后，确保绿底/亮字/绿边生效 */
+html body[data-theme="transparent"]
+  :is(.btn-commit, .cb-resolve, .st-save, .btn-primary, .btn-act-merge, .btn-browse):hover:not(:disabled) {
+  background-color: color-mix(
+    in srgb,
+    var(--cyber-green) 26%,
+    rgba(5, 12, 26, 0.78)
+  ) !important;
+  color: #eafff7 !important;
+  border-color: var(--cyber-green) !important;
+  box-shadow: var(--cyber-glow-sm);
+}
+
+/* 提交按钮就绪态柔和呼吸光环（opacity 动画，非 box-shadow 动画） */
+html body[data-theme="transparent"] .btn-commit:not(:disabled)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: none;
+  clip-path: polygon(
+    var(--cyber-cut) 0,
+    calc(100% - var(--cyber-cut)) 0,
+    100% var(--cyber-cut),
+    100% calc(100% - var(--cyber-cut)),
+    calc(100% - var(--cyber-cut)) 100%,
+    var(--cyber-cut) 100%,
+    0 calc(100% - var(--cyber-cut)),
+    0 var(--cyber-cut)
+  );
+  border: 1px solid color-mix(in srgb, var(--cyber-green) 70%, transparent);
+  box-shadow: inset 0 0 12px color-mix(in srgb, var(--cyber-green) 35%, transparent);
+  opacity: 0.25;
+  animation: cyber-breathe 2.6s ease-in-out infinite;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   4A. 微交互：Logo 故障 / 弹窗展开扫描 / 警示条纹 / Toast 倒计时
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* 弹窗与下拉菜单：全息展开 + 单次激光扫描线 */
+html body[data-theme="transparent"]
+  :is(
+    [role="dialog"] > :first-child,
+    .update-overlay > :first-child,
+    .more-menu,
+    details[open] > .root-menu
+  ) {
+  animation: cyber-unfold 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html body[data-theme="transparent"]
+  :is(
+    [role="dialog"] > :first-child,
+    .update-overlay > :first-child,
+    .more-menu,
+    details[open] > .root-menu
+  )::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 20%;
+  z-index: 40;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--cyber-cyan) 30%, transparent) 50%,
+    transparent
+  );
+  opacity: 0;
+  transform: translateY(0);
+  animation: cyber-scan-once 0.55s ease-out 1;
+}
+html body[data-theme="transparent"]
+  :is([role="dialog"] > :first-child, .update-overlay > :first-child) {
+  position: relative;
+}
+
+/* 冲突横幅 / 错误栏：赛博斜向警示条纹 */
+html body[data-theme="transparent"] .conflict-banner {
+  overflow: hidden;
+}
+html body[data-theme="transparent"] .conflict-banner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    45deg,
+    color-mix(in srgb, var(--cyber-pink) 16%, transparent) 0 8px,
+    transparent 8px 16px
+  );
+  animation: cyber-stripes 2.4s linear infinite;
+}
+html body[data-theme="transparent"] .conflict-banner > * {
+  position: relative;
+  z-index: 1;
+}
+html body[data-theme="transparent"]
+  :is(.error, .cw-error, .cv-error, .st-error, .bp-error) {
+  background-color: color-mix(in srgb, var(--cyber-pink) 12%, transparent) !important;
+  background-image: repeating-linear-gradient(
+    45deg,
+    color-mix(in srgb, var(--cyber-pink) 16%, transparent) 0 8px,
+    transparent 8px 16px
+  ) !important;
+  border-color: color-mix(in srgb, var(--cyber-pink) 35%, transparent);
+  animation: cyber-stripes 2.4s linear infinite;
+}
+
+/* Toast 激光倒计时进度条（与 duration 同步衰减） */
+html body[data-theme="transparent"] .toast {
+  overflow: hidden;
+}
+html body[data-theme="transparent"] .toast-progress {
+  display: block;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--cyber-cyan), var(--cyber-pink));
+  box-shadow: var(--cyber-glow-sm);
+  animation: cyber-toast-countdown var(--toast-duration, 3500ms) linear forwards;
+}
+
+/* 指针反光折射（cyberEffects.ts 同步写入祖先链 --mx / --my） */
+html body[data-theme="transparent"] .more-item,
+html body[data-theme="transparent"] .diff-file,
+html body[data-theme="transparent"] .commit-header,
+html body[data-theme="transparent"] .repo-branch-btn,
+html body[data-theme="transparent"] .cl-add-btn,
+html body[data-theme="transparent"] .tab-btn,
+html body[data-theme="transparent"]
+  :is(.diff-view > .placeholder) {
+  position: relative;
+}
+html body[data-theme="transparent"] .more-item,
+html body[data-theme="transparent"] .commit-header,
+html body[data-theme="transparent"] .repo-branch-btn,
+html body[data-theme="transparent"] .cl-add-btn,
+html body[data-theme="transparent"] .tab-btn {
+  overflow: hidden;
+}
+html body[data-theme="transparent"]
+  :is(
+    .command-deck,
+    .file-list,
+    .commit-list,
+    .commit-area,
+    .diff-file,
+    .commit-header,
+    .repo-group,
+    .conflict-banner,
+    .toast,
+    .diff-view > .placeholder,
+    .current-path,
+    .current-path-empty,
+    .btn-refresh,
+    .tab-btn,
+    .btn-remote,
+    .btn-commit,
+    .sub-btn,
+    .repo-branch-btn,
+    .cl-add-btn,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .theme-card,
+    .more-item,
+    .bp-btn,
+    .project-btn
+  ) {
+  --mx: 50%;
+  --my: 50%;
+}
+
+/* 顶栏指挥桥：不设 overflow: hidden，避免裁切 .more-menu */
+html body[data-theme="transparent"] .command-deck::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    240px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-cyan) 16%, transparent),
+    color-mix(in srgb, var(--cyber-pink) 6%, transparent) 45%,
+    transparent 72%
+  );
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+html body[data-theme="transparent"] .command-deck:hover::after {
+  opacity: 1;
+}
+
+/* 左下提交控制台（已由 clip-path 裁切） */
+html body[data-theme="transparent"] .commit-area::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    200px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-cyan) 14%, transparent),
+    color-mix(in srgb, var(--cyber-pink) 5%, transparent) 45%,
+    transparent 72%
+  );
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+html body[data-theme="transparent"] .commit-area > * {
+  position: relative;
+  z-index: 1;
+}
+html body[data-theme="transparent"] .commit-area:hover::after {
+  opacity: 1;
+}
+
+/* 卡片 / 详情头 / 空状态胶囊 / 菜单项 */
+html body[data-theme="transparent"]
+  :is(
+    .repo-group,
+    .theme-card,
+    .conflict-banner,
+    .toast,
+    .project-btn,
+    .bp-btn,
+    .more-item,
+    .commit-header,
+    .diff-view > .placeholder
+  )::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: radial-gradient(
+    180px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-cyan) 16%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+html body[data-theme="transparent"]
+  :is(
+    .repo-group,
+    .theme-card,
+    .conflict-banner,
+    .toast,
+    .project-btn,
+    .bp-btn,
+    .more-item,
+    .commit-header,
+    .diff-view > .placeholder
+  ):hover::after {
+  opacity: 1;
+}
+
+/* Diff 卡片光斑更克制，不干扰读代码 */
+html body[data-theme="transparent"] .diff-file::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: radial-gradient(
+    200px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-cyan) 10%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+html body[data-theme="transparent"] .diff-file:hover::after {
+  opacity: 1;
+}
+
+/* 各类按钮与路径框：紧致聚焦光斑 */
+html body[data-theme="transparent"]
+  :is(
+    .current-path,
+    .current-path-empty,
+    .btn-refresh,
+    .tab-btn,
+    .btn-remote,
+    .sub-btn,
+    .repo-branch-btn,
+    .cl-add-btn,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action
+  )::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: radial-gradient(
+    110px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-cyan) 20%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+html body[data-theme="transparent"]
+  :is(
+    .current-path,
+    .current-path-empty,
+    .btn-refresh,
+    .tab-btn,
+    .btn-remote,
+    .sub-btn,
+    .repo-branch-btn,
+    .cl-add-btn,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action
+  ):hover:not(:disabled)::after {
+  opacity: 1;
+}
+
+/* .btn-commit 的 ::after 已被呼吸光环占用，光斑改用 ::before */
+html body[data-theme="transparent"] .btn-commit:not(:disabled)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    120px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--cyber-green) 24%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+html body[data-theme="transparent"] .btn-commit:hover:not(:disabled)::before {
+  opacity: 1;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   4A. History 分支图 / Diff 赛博配色
+   ═══════════════════════════════════════════════════════════════════ */
+
+html body[data-theme="transparent"] .graph-svg circle.active {
+  filter: drop-shadow(0 0 4px var(--cyber-cyan));
+}
+html body[data-theme="transparent"] .log-row.selected,
+html body[data-theme="transparent"] .merged-row.selected {
+  background: color-mix(in srgb, var(--cyber-cyan) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--cyber-cyan);
+}
+html body[data-theme="transparent"] .log-row:hover,
+html body[data-theme="transparent"] .merged-row:hover {
+  background: color-mix(in srgb, var(--cyber-cyan) 7%, transparent);
+}
+html body[data-theme="transparent"] .repo-chip {
+  background: color-mix(in srgb, var(--cyber-purple) 18%, transparent);
+  color: var(--purple-text);
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .repo-chip.repo-main {
+  background: color-mix(in srgb, var(--cyber-cyan) 16%, transparent);
+  color: var(--cyber-cyan);
+}
+/* 横向滚动时粘性拓扑图加不透明深色底衬 + 右侧微投影，防止信息列文字透穿 */
+html body[data-theme="transparent"] .graph-svg {
+  background: transparent;
+}
+html body[data-theme="transparent"] .log-scroll.scrolled-x .graph-svg {
+  background: rgba(5, 12, 26, 0.92);
+  box-shadow:
+    4px 0 14px rgba(0, 0, 0, 0.45),
+    1px 0 0 color-mix(in srgb, var(--cyber-cyan) 24%, transparent);
+}
+/* 悬浮预览卡片与右键菜单：赛博透明风格 */
+html body[data-theme="transparent"] .commit-popover,
+html body[data-theme="transparent"] .commit-ctx-menu {
+  background: rgba(5, 12, 26, 0.94);
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 46%, transparent);
+  border-radius: 0;
+  color: #d4e8fb;
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.5),
+    var(--cyber-glow-sm);
+  font-family: var(--cyber-font);
+}
+html body[data-theme="transparent"] .commit-popover {
+  background-image: var(--cyber-scanline);
+}
+html body[data-theme="transparent"] .commit-popover .ref-badge,
+html body[data-theme="transparent"] .log-row .ref-badge,
+html body[data-theme="transparent"] .merged-row .ref-badge {
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-item {
+  border-radius: 0;
+  color: #d4e8fb;
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cyber-cyan) 14%, transparent);
+  color: var(--cyber-cyan);
+  text-shadow: var(--cyber-text-glow);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-reset {
+  color: var(--cyber-amber);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-tag {
+  color: var(--cyber-green);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-focus {
+  color: var(--cyber-cyan);
+}
+html body[data-theme="transparent"] .commit-ctx-menu .ctx-sep {
+  background: color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+}
+html body[data-theme="transparent"] .commit-popover .pop-merge {
+  border-radius: 0;
+}
+
+html body[data-theme="transparent"] .line-added {
+  background: color-mix(in srgb, var(--cyber-green) 12%, transparent);
+  border-left-color: var(--cyber-green);
+}
+html body[data-theme="transparent"] .line-removed {
+  background: color-mix(in srgb, var(--cyber-pink) 12%, transparent);
+  border-left-color: var(--cyber-pink);
+}
+html body[data-theme="transparent"] .line-added .ln-prefix {
+  color: var(--cyber-green);
+}
+html body[data-theme="transparent"] .line-removed .ln-prefix {
+  color: var(--cyber-pink);
+}
+html body[data-theme="transparent"] .line-added.line-selectable:hover {
+  background: color-mix(in srgb, var(--cyber-green) 20%, transparent);
+}
+html body[data-theme="transparent"] .line-removed.line-selectable:hover {
+  background: color-mix(in srgb, var(--cyber-pink) 20%, transparent);
+}
+html body[data-theme="transparent"] .diff-file,
+html body[data-theme="transparent"] .commit-header {
+  background: rgba(5, 11, 24, calc(0.68 + var(--window-bg-alpha, 0.7) * 0.24));
+  background-image: var(--cyber-scanline);
+  border-color: color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+  border-radius: 0;
+}
+html body[data-theme="transparent"] .commit-header {
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+}
+html body[data-theme="transparent"]
+  :is(.diff-close-btn, .detail-close-btn, .diff-empty-close):hover:not(:disabled) {
+  border-color: var(--cyber-pink) !important;
+  color: var(--cyber-pink) !important;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--cyber-pink) 36%, transparent);
+}
+html body[data-theme="transparent"] .diff-header {
+  background: rgba(4, 9, 20, calc(0.78 + var(--window-bg-alpha, 0.7) * 0.16));
+}
+html body[data-theme="transparent"] .dm-tabs {
+  border-radius: 0;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 42%, transparent);
+}
+html body[data-theme="transparent"] .dm-tab {
+  border-radius: 0;
+  color: #b8d3ee;
+}
+html body[data-theme="transparent"] .dm-tab + .dm-tab {
+  border-left-color: color-mix(in srgb, var(--cyber-cyan) 32%, transparent);
+}
+html body[data-theme="transparent"] .dm-tab:hover {
+  background: color-mix(in srgb, var(--cyber-cyan) 12%, transparent);
+  color: #f4f9ff;
+}
+html body[data-theme="transparent"] .dm-tab.active {
+  background: color-mix(in srgb, var(--cyber-cyan) 22%, transparent);
+  color: var(--cyber-cyan);
+  text-shadow: var(--cyber-text-glow);
+}
+html body[data-theme="transparent"] .dm-nav-btn,
+html body[data-theme="transparent"] .dm-btn {
+  border-radius: 0;
+  border-color: color-mix(in srgb, var(--cyber-cyan) 38%, transparent);
+  color: #d4e8fb;
+  background: rgba(4, 10, 22, 0.72);
+}
+html body[data-theme="transparent"] .dm-nav-btn:hover:not(:disabled),
+html body[data-theme="transparent"] .dm-btn:hover {
+  border-color: var(--cyber-cyan);
+  color: var(--cyber-cyan);
+  background: color-mix(in srgb, var(--cyber-cyan) 14%, transparent);
+}
+html body[data-theme="transparent"] .hunk-header {
+  background: rgba(4, 10, 22, 0.76);
+}
+html body[data-theme="transparent"] .hunk-actions {
+  background: rgba(4, 10, 22, 0.88);
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   动效 / 发光开关兜底
+   ═══════════════════════════════════════════════════════════════════ */
+
+html body[data-theme="transparent"][data-animations="false"] *,
+html body[data-theme="transparent"][data-animations="false"] *::before,
+html body[data-theme="transparent"][data-animations="false"] *::after {
+  animation: none !important;
+  transition-duration: 0s !important;
+}
+html body[data-theme="transparent"][data-animations="false"]
+  :is(.file-list, .commit-list) {
+  --cyber-spot: 0 !important;
+}
+html body[data-theme="transparent"][data-animations="false"]
+  :is(
+    .command-deck,
+    .commit-area,
+    .diff-file,
+    .commit-header,
+    .repo-group,
+    .theme-card,
+    .conflict-banner,
+    .toast,
+    .project-btn,
+    .bp-btn,
+    .more-item,
+    .diff-view > .placeholder,
+    .current-path,
+    .current-path-empty,
+    .btn-refresh,
+    .tab-btn,
+    .btn-remote,
+    .sub-btn,
+    .repo-branch-btn,
+    .cl-add-btn,
+    .cb-btn,
+    .st-save,
+    .st-cancel,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action
+  )::after,
+html body[data-theme="transparent"][data-animations="false"] .btn-commit::before,
+html body[data-theme="transparent"][data-animations="false"]
+  :is(
+    .btn-remote,
+    .cb-btn,
+    .st-save,
+    .bp-create-btn,
+    .btn-primary,
+    .btn-act-merge,
+    .btn-browse,
+    .ub-install,
+    .btn-action,
+    .btn-plain,
+    .btn-danger,
+    .st-cancel,
+    .cw-stale-btn,
+    .btn-refresh
+  )::before {
+  opacity: 0 !important;
+}
+html body[data-theme="transparent"][data-animations="false"] .btn-commit:not(:disabled)::after {
+  opacity: 0.35;
+}
+html body[data-theme="transparent"][data-animations="false"] .toast-progress {
+  transform: scaleX(1);
+  opacity: 0.55;
+}
+
+html body[data-theme="transparent"][data-glow="off"] .command-deck,
+html body[data-theme="transparent"][data-glow="off"] .command-deck .tab-bar,
+html body[data-theme="transparent"][data-glow="off"] .command-deck .tab-btn.tab-active,
+html body[data-theme="transparent"][data-glow="off"] .btn-commit,
+html body[data-theme="transparent"][data-glow="off"] .btn-commit:not(:disabled)::after,
+html body[data-theme="transparent"][data-glow="off"] .split-handle:hover::after,
+html body[data-theme="transparent"][data-glow="off"] .split-handle:focus-visible::after,
+html body[data-theme="transparent"][data-glow="off"] .toast,
+html body[data-theme="transparent"][data-glow="off"] .repo-group,
+html body[data-theme="transparent"][data-glow="off"] .logo,
+html body[data-theme="transparent"][data-glow="off"] .graph-svg circle.active {
+  box-shadow: none !important;
+  filter: none !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   Keyframes（全部仅 transform / opacity / background-position）
+   ═══════════════════════════════════════════════════════════════════ */
+
+@keyframes cyber-beam {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -120% 0;
+  }
+}
+@keyframes cyber-glitch {
+  0% {
+    opacity: 0.85;
+    transform: translate(-1px, 0);
+    color: var(--cyber-cyan);
+    -webkit-text-fill-color: var(--cyber-cyan);
+  }
+  50% {
+    opacity: 0.7;
+    transform: translate(1px, 0);
+    color: var(--cyber-pink);
+    -webkit-text-fill-color: var(--cyber-pink);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(0, 0);
+  }
+}
+@keyframes cyber-unfold {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes cyber-scan-once {
+  0% {
+    opacity: 0.9;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(400%);
+  }
+}
+@keyframes cyber-breathe {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+@keyframes cyber-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+@keyframes cyber-stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    /* 45° 条纹水平周期 = 16px * sqrt(2)，无缝平铺无跳动 */
+    background-position: 22.627px 0;
+  }
+}

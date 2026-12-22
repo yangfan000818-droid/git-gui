@@ -9,9 +9,32 @@ export interface MergeRegion {
   base: string[];
   theirs: string[];
 }
-// 单边:applied|ignored;冲突:undecided|left|right|both|edited。
+
+// 交换列时同步交换单侧改动的归属，避免自动并入时选错版本。
+export function swapRegionSides(regions: MergeRegion[]): MergeRegion[] {
+  return regions.map((region) => ({
+    ...region,
+    kind:
+      region.kind === "OursOnly"
+        ? "TheirsOnly"
+        : region.kind === "TheirsOnly"
+          ? "OursOnly"
+          : region.kind,
+    ours: region.theirs,
+    theirs: region.ours,
+  }));
+}
+
+// 单边:applied|ignored;冲突:undecided|left|right|both|both_reversed|edited。
 export type Decision =
-  "applied" | "ignored" | "undecided" | "left" | "right" | "both" | "edited";
+  | "applied"
+  | "ignored"
+  | "undecided"
+  | "left"
+  | "right"
+  | "both"
+  | "both_reversed"
+  | "edited";
 
 // 文本段末尾补换行:拼接时少一个换行会把下一段粘到同一行。
 export function nlTerm(t: string): string {
@@ -38,11 +61,20 @@ export function regionResultText(
       if (d === "right") return r.theirs.join("");
       // ours 末行无换行(文件末尾)时补一个,否则 theirs 会粘到同一行。
       if (d === "both") return nlTerm(r.ours.join("")) + r.theirs.join("");
-      // 同样要补换行:startEdit 预填的文本末尾有换行,但用户删掉它是最自然不过的
-      // 事(手工敲完最后一个字符就收手),不补的话下一段会整段粘到这一行末尾。
-      if (d === "edited") return nlTerm(editedText);
+      // 先右后左:同理 theirs 末行无换行时要补一个,避免 ours 粘上来。
+      if (d === "both_reversed")
+        return nlTerm(r.theirs.join("")) + r.ours.join("");
+      if (d === "edited") return editedText;
       return ""; // undecided
   }
+}
+
+// 只在两段非空文本之间补换行，保留文件末尾的手工编辑。
+function joinRegions(parts: string[]): string {
+  const nonempty = parts.filter(Boolean);
+  return nonempty
+    .map((part, i) => (i === nonempty.length - 1 ? part : nlTerm(part)))
+    .join("");
 }
 
 // 整份结果文本。
@@ -51,9 +83,9 @@ export function mergeResult(
   decisions: Decision[],
   edited: string[],
 ): string {
-  return regions
-    .map((r, i) => regionResultText(r, decisions[i], edited[i]))
-    .join("");
+  return joinRegions(
+    regions.map((r, i) => regionResultText(r, decisions[i], edited[i])),
+  );
 }
 
 // 手动编辑的起始文本:未决冲突块回写成 zdiff3 标记(写回时会被拦下,逼你处理完)。
@@ -61,23 +93,24 @@ export function manualDraft(
   regions: MergeRegion[],
   decisions: Decision[],
   edited: string[],
+  reversed = false,
 ): string {
-  return regions
-    .map((r, i) => {
+  return joinRegions(
+    regions.map((r, i) => {
       if (r.kind === "Conflict" && decisions[i] === "undecided") {
         return (
-          "<<<<<<< ours\n" +
+          (reversed ? "<<<<<<< theirs\n" : "<<<<<<< ours\n") +
           nlTerm(r.ours.join("")) +
           "||||||| base\n" +
           nlTerm(r.base.join("")) +
           "=======\n" +
           nlTerm(r.theirs.join("")) +
-          ">>>>>>> theirs\n"
+          (reversed ? ">>>>>>> ours\n" : ">>>>>>> theirs\n")
         );
       }
       return regionResultText(r, decisions[i], edited[i]);
-    })
-    .join("");
+    }),
+  );
 }
 
 // 文本是否仍含冲突标记(行首 <<<<<<< 或 >>>>>>>)。

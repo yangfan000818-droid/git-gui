@@ -1,7 +1,17 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { applyTitleBar } from "$lib/titleBar";
+  import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { applyAppearance } from "$lib/appearance";
+  import { watchGlassRegions } from "$lib/glass";
+  import { installCyberEffects } from "$lib/cyberEffects";
+  import {
+    beginSplitResize,
+    clampSplitWidth,
+    clearStoredWidth,
+    readStoredWidth,
+    storeWidth,
+  } from "$lib/split";
+  import { hasPendingConflict } from "$lib/conflictState";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, ask } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
@@ -42,9 +52,7 @@
     ConflictState,
     FileDiff,
     FileEntry,
-    FileStatus,
     Hunk,
-    IntegrationKind,
     LogEntry,
     PrecommitReport,
     PrecommitWarning,
@@ -55,35 +63,24 @@
     PushOutcome,
   } from "$lib/gitTypes";
   import {
-    buildRepoView,
     COMMIT_PUSH_KEY,
     INTEGRATION_LABEL,
-    joinPath,
     pushMsg,
     repoLabel,
     sameDiff,
     SUB_STATE_LABEL,
   } from "$lib/repoView";
+  import {
+    isInitialized,
+    loadWorkspace,
+    updateTarget,
+    type Project,
+    type UpdateTarget,
+  } from "$lib/workspace";
   import "../lib/themes.css";
 
-  function applyAppearance(s: AppearanceSettings) {
-    const body = document.body;
-    body.setAttribute("data-theme", s.theme || "neon-dark");
-    body.setAttribute("data-density", s.density || "comfortable");
-    body.setAttribute("data-font-size", s.font_size || "medium");
-    body.setAttribute(
-      "data-animations",
-      s.animations_enabled ? "true" : "false",
-    );
-    body.setAttribute("data-scanline", s.scanline_enabled ? "true" : "false");
-    body.setAttribute("data-glow", s.glow_intensity || "medium");
-    const transparency = Math.min(
-      100,
-      Math.max(0, s.background_transparency ?? 30),
-    );
-    body.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-    applyTitleBar(s.theme, transparency);
-  }
+  onMount(watchGlassRegions);
+  onMount(installCyberEffects);
 
   // 启动时加载外观设置
   onMount(async () => {
@@ -115,24 +112,100 @@
     }
   });
 
+  // ── 赛博 Logo 微故障（刷新触发，150ms 后自动消失）──
+  let logoGlitch = $state(false);
+  let logoGlitchTimer: ReturnType<typeof setTimeout> | null = null;
+  function pulseLogo() {
+    logoGlitch = true;
+    if (logoGlitchTimer) clearTimeout(logoGlitchTimer);
+    logoGlitchTimer = setTimeout(() => {
+      logoGlitch = false;
+      logoGlitchTimer = null;
+    }, 160);
+  }
+
+  // ── 可拖拽分栏宽度（持久化到 localStorage，双击复位）──
+  const CHANGES_SPLIT_KEY = "gitsail.split.changes.width";
+  const CHANGES_SPLIT_MIN = 200;
+  const CHANGES_SPLIT_MAX = 640;
+  let fileListWidth = $state<number | null>(
+    readStoredWidth(CHANGES_SPLIT_KEY, CHANGES_SPLIT_MIN, CHANGES_SPLIT_MAX),
+  );
+  function changesSplitMax(el: HTMLElement): number {
+    return Math.max(
+      CHANGES_SPLIT_MIN + 60,
+      Math.min(CHANGES_SPLIT_MAX, el.clientWidth - 300),
+    );
+  }
+  function startChangesResize(e: PointerEvent) {
+    const handle = e.currentTarget as HTMLElement;
+    const split = handle.parentElement;
+    const list = split?.querySelector<HTMLElement>(".file-list");
+    if (!split || !list) return;
+    beginSplitResize({
+      event: e,
+      startWidth: list.getBoundingClientRect().width,
+      min: CHANGES_SPLIT_MIN,
+      max: () => changesSplitMax(split),
+      onResize: (w) => (fileListWidth = w),
+      onEnd: (w) => {
+        fileListWidth = w;
+        storeWidth(CHANGES_SPLIT_KEY, w);
+      },
+    });
+  }
+  function resetChangesWidth() {
+    fileListWidth = null;
+    clearStoredWidth(CHANGES_SPLIT_KEY);
+  }
+  function nudgeChangesWidth(delta: number) {
+    const handle = document.querySelector<HTMLElement>(
+      ".split-handle[data-split='changes']",
+    );
+    const split = handle?.parentElement;
+    const list = split?.querySelector<HTMLElement>(".file-list");
+    if (!split || !list) return;
+    const base = fileListWidth ?? list.getBoundingClientRect().width;
+    const next = clampSplitWidth(
+      base + delta,
+      CHANGES_SPLIT_MIN,
+      changesSplitMax(split),
+    );
+    fileListWidth = next;
+    storeWidth(CHANGES_SPLIT_KEY, next);
+  }
+
   // ── 状态 ──
-  let path = $state(""); // 主仓库路径
-  let status = $state<RepoStatus | null>(null); // 主仓库状态（分支/ahead-behind/冲突/子仓库列表）
-  let repos = $state<RepoView[]>([]); // 主仓库 + 各子仓库
+  let project = $state<Project | null>(null);
+  let workspace = $derived(!!project?.roots.length);
+  // 单仓操作用明确选中的根目录。工作区父目录只用于展示、发现和最近打开。
+  let path = $state("");
+  let repos = $state<RepoView[]>([]);
+  let initializedRepos = $derived(repos.filter(isInitialized));
+  let activeRepo = $derived(
+    initializedRepos.find((repo) => repo.path === path),
+  );
+  let submodules = $derived(repos.filter((repo) => repo.parentPath));
+  let workspaceRoots = $derived(
+    workspace
+      ? initializedRepos.map((repo) => ({ name: repo.label, path: repo.path }))
+      : [],
+  );
+  let workspaceWarnings = $state<string[]>([]);
   let selectedRepoPath = $state<string | null>(null); // 当前选中文件所属仓库
   let selectedFilePath = $state<string | null>(null); // 选中文件路径(列表高亮 + 懒加载键)
   let selectedFile = $state<FileDiff | null>(null); // 懒加载的完整 diff
   let diffLoading = $state(false);
+  let diffRequest = 0;
   let activeList = $state<"unstaged" | "staged">("unstaged");
   let loading = $state(false);
   let error = $state("");
   let tab = $state<"changes" | "history">("changes");
+  let historyView: ReturnType<typeof HistoryView> | undefined = $state();
   let showProjectPicker = $state(false);
   let showUpdate = $state(false); // 更新弹层
   // 更新弹层入参:子仓列表 / 标题 / 是否仅子仓(跳过主仓库整合)。
-  let updateSubmodules = $state<
-    { name: string; path: string; status: string }[]
-  >([]);
+  let updateSubmodules = $state<UpdateTarget[]>([]);
   let updateTitle = $state("全部更新");
   let updateSubsOnly = $state(false);
   // 「更新后推送」:推送被拒(远端领先)时,按全局策略更新该仓并在成功后自动推送。
@@ -148,15 +221,18 @@
     resolve: (proceed: boolean) => void;
   } | null>(null);
 
+  let toastSeq = 0;
   let toast = $state<{
+    id: number;
     message: string;
     kind: ToastKind;
     duration: number;
+    closable?: boolean;
     action?: { label: string; onAction: () => void };
   } | null>(null);
 
   function showToast(message: string, kind: ToastKind, duration = 3500) {
-    toast = { message, kind, duration };
+    toast = { id: ++toastSeq, message, kind, duration };
   }
 
   function closeToast() {
@@ -167,6 +243,7 @@
   // 凭据由后端操作返回、仅存内存、单次有效;新 toast 顶掉旧的即失去入口(reflog 兜底)。
   function showUndoToast(repoPath: string, message: string, action: unknown) {
     toast = {
+      id: ++toastSeq,
       message,
       kind: "success",
       duration: 8000,
@@ -223,11 +300,7 @@
   let showMore = $state(false); // 顶栏「⋯ 更多」下拉(收纳次要操作,给顶栏减负)
   // ── 冲突态(主界面发现与重入):每次 reload 探测主仓库 ──
   let conflictState = $state<ConflictState | null>(null);
-  // 处于冲突/未完成整合态:有进行中整合,或仍有未合并文件(stash 还原冲突)。
-  let inConflict = $derived(
-    !!conflictState &&
-      (conflictState.kind !== "None" || conflictState.files.length > 0),
-  );
+  let inConflict = $derived(conflictState && hasPendingConflict(conflictState));
   // 有冲突的仓库(主仓在前):子仓库的冲突只能从各自 status 发现,
   // 顶层 conflictState 只探测主仓库。
   let conflictedRepos = $derived(repos.filter((r) => r.conflicted.length > 0));
@@ -275,13 +348,195 @@
         });
       }
       await refresh();
+      await emit("conflict-done", { path, action: "aborted" });
     } catch (e) {
       error = String(e);
     }
   }
   let branchDiff = $state<BranchDiff | null>(null); // 分支↔工作区差异弹层(Show Diff with Working Tree)
   let compareResult = $state<CompareResult | null>(null); // 分支↔当前提交对比弹层(Compare with Current)
-  let subCount = $derived(status?.submodules.length ?? 0); // 子仓库数(顶部「更新子仓库」据此启用)
+
+  // ── 对比弹层:合并/变基快捷操作与提交详情预览 ──
+  type BranchUpdateOutcome =
+    | "AlreadyUpToDate"
+    | "Resolved"
+    | { FastForwarded: { commits: number } }
+    | { Integrated: { commits: number; strategy: "Merge" | "Rebase" } }
+    | { Conflicted: { files: string[] } }
+    | { StashRestoreConflict: { files: string[] } }
+    | { SubmoduleSyncFailed: { error: string } };
+  let cmpActionBusy = $state(false);
+  let cmpCommitSha = $state<string | null>(null);
+  let cmpCommitMsg = $state("");
+  let cmpCommitFiles = $state<FileDiff[]>([]);
+  let cmpCommitLoading = $state(false);
+  let cmpCommitError = $state("");
+  let cmpCommitReq = 0;
+
+  function closeCompareCommit() {
+    cmpCommitReq++;
+    cmpCommitSha = null;
+    cmpCommitMsg = "";
+    cmpCommitFiles = [];
+    cmpCommitError = "";
+    cmpCommitLoading = false;
+  }
+
+  async function selectCompareCommit(c: LogEntry) {
+    if (!compareResult) return;
+    const req = ++cmpCommitReq;
+    cmpCommitSha = c.full_sha;
+    cmpCommitLoading = true;
+    cmpCommitError = "";
+    cmpCommitMsg = "";
+    cmpCommitFiles = [];
+    const repoPath = compareResult.repoPath;
+    try {
+      const [msg, files] = await Promise.all([
+        invoke<string>("repo_commit_message", {
+          path: repoPath,
+          sha: c.full_sha,
+        }),
+        invoke<FileDiff[]>("repo_commit_files", {
+          path: repoPath,
+          sha: c.full_sha,
+        }),
+      ]);
+      if (req !== cmpCommitReq) return;
+      cmpCommitMsg = msg;
+      cmpCommitFiles = files;
+    } catch (e) {
+      if (req !== cmpCommitReq) return;
+      cmpCommitError = String(e);
+    } finally {
+      if (req === cmpCommitReq) cmpCommitLoading = false;
+    }
+  }
+
+  function compareOutcomeNotice(
+    o: BranchUpdateOutcome,
+    name: string,
+    operation: "merge" | "rebase",
+  ): { message: string; kind: "success" | "info" } {
+    const variant = typeof o === "string" ? o : Object.keys(o)[0];
+    const data = <T,>(key: string): T | undefined =>
+      typeof o === "string"
+        ? undefined
+        : (o as unknown as Record<string, T>)[key];
+    if (variant === "AlreadyUpToDate") {
+      return {
+        message: `已是最新，无需${operation === "merge" ? "合并" : "变基"}`,
+        kind: "info",
+      };
+    }
+    if (variant === "FastForwarded") {
+      const d = data<{ commits: number }>("FastForwarded")!;
+      return {
+        message:
+          operation === "merge"
+            ? `已将 ${name} 合并到当前分支（快进 ${d.commits} 个提交）`
+            : `已将当前分支变基到 ${name}（快进 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    if (variant === "Integrated") {
+      const d = data<{ commits: number; strategy: "Merge" | "Rebase" }>(
+        "Integrated",
+      )!;
+      if (operation === "rebase" || d.strategy === "Rebase") {
+        return {
+          message: `已将当前分支变基到 ${name}（重放 ${d.commits} 个提交）`,
+          kind: "success",
+        };
+      }
+      return {
+        message: `已将 ${name} 合并到当前分支（合并 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    return {
+      message:
+        operation === "merge"
+          ? `已将 ${name} 合并到当前分支`
+          : `已将当前分支变基到 ${name}`,
+      kind: "success",
+    };
+  }
+
+  async function compareIntegrate(operation: "merge" | "rebase") {
+    const cmp = compareResult;
+    if (!cmp || cmpActionBusy) return;
+    cmpActionBusy = true;
+    try {
+      let ignoreWhitespace = true;
+      try {
+        const s = await invoke<{ ignore_whitespace: boolean }>("get_settings");
+        ignoreWhitespace = s.ignore_whitespace;
+      } catch {
+        ignoreWhitespace = true;
+      }
+      const options = {
+        strategy: operation === "merge" ? "Merge" : "Rebase",
+        ignore_whitespace: ignoreWhitespace,
+        recurse_submodules: false,
+      };
+      const r =
+        operation === "merge"
+          ? await invoke<BranchUpdateOutcome>("repo_merge_branch", {
+              path: cmp.repoPath,
+              branch: cmp.branchRef,
+              options,
+              noFf: false,
+            })
+          : await invoke<BranchUpdateOutcome>("repo_rebase_branch", {
+              path: cmp.repoPath,
+              branch: cmp.branchRef,
+              options,
+            });
+      const variant = typeof r === "string" ? r : Object.keys(r)[0];
+      const stillCurrent = compareResult === cmp;
+      if (variant === "Conflicted" || variant === "StashRestoreConflict") {
+        if (stillCurrent) {
+          compareResult = null;
+          closeCompareCommit();
+          await openConflictResolutionFor(cmp.repoPath);
+        } else {
+          await refresh();
+        }
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = (r as { SubmoduleSyncFailed: { error: string } })
+          .SubmoduleSyncFailed;
+        showToast(
+          `${operation === "merge" ? "合并" : "变基"}已完成，但子仓库同步失败：${d.error}`,
+          "error",
+          6000,
+        );
+        if (stillCurrent) {
+          compareResult = null;
+          closeCompareCommit();
+        }
+        await refresh();
+        return;
+      }
+      const notice = compareOutcomeNotice(r, cmp.branch, operation);
+      if (stillCurrent) {
+        compareResult = null;
+        closeCompareCommit();
+      }
+      showToast(notice.message, notice.kind);
+      await refresh();
+    } catch (e) {
+      showToast(
+        `${operation === "merge" ? "合并" : "变基"}失败:${String(e)}`,
+        "error",
+        6000,
+      );
+    } finally {
+      cmpActionBusy = false;
+    }
+  }
 
   // 统一提交框(WebStorm 风格):一条提交信息应用于所有有暂存改动的仓库
   let commitMessage = $state("");
@@ -293,7 +548,10 @@
   let generatingRepo = $state<string | null>(null); // 当前正在生成的仓库(单/批量)
   let generatingIndex = $state(0); // 批量生成进度(1-based,用于"生成中 i/N"提示)
   let aiError = $state<Record<string, string>>({}); // per-repo 生成错误
-  let amendMode = $state(false); // amend 模式:仅修改主仓库上次提交
+  let amendMode = $state(false);
+  let amendLabel = $derived(
+    workspace ? "「" + (activeRepo?.label ?? "仓库不可用") + "」" : "主仓库",
+  );
   let commitResult = $state("");
   // 提交后自动推送(记住上次选择,存 localStorage)。
   let commitThenPush = $state(false);
@@ -425,7 +683,7 @@
   // 提交单个变更集:只提交该组文件(工作区内容,经 commit_paths 隔离其它已暂存改动)。
   async function commitChangelist(repo: RepoView, files: FileEntry[]) {
     const message = commitMessage.trim();
-    if (!message || files.length === 0) return;
+    if (operating || amendMode || !message || files.length === 0) return;
     operating = true;
     error = "";
     commitResult = "";
@@ -448,17 +706,15 @@
   let totalUnstaged = $derived(
     repos.reduce((n, r) => n + r.unstaged.length, 0),
   );
+  let hasChangelistFiles = $derived(
+    repos.some((r) => r.unstaged.length > 0 && clActive(r.path)),
+  );
   let stagedRepos = $derived(repos.filter((r) => r.staged.length > 0));
   let totalStaged = $derived(
     stagedRepos.reduce((n, r) => n + r.staged.length, 0),
   );
   let commitSummary = $derived(
     stagedRepos.map((r) => `${r.label} (${r.staged.length})`).join(" · "),
-  );
-
-  // StashView 目标仓库列表（主仓 + 已初始化子仓，对标 WebStorm 的 Git Root 下拉）
-  let stashableRepos = $derived(
-    repos.filter((r) => r.subStatus !== "Uninitialized"),
   );
 
   // ── 文件监视:后端 debounce 500ms 后 emit "repo-changed",前端再接一次 debounce 防抖 ──
@@ -472,7 +728,7 @@
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      if (status) refresh();
+      if (project && !loading && !showUpdate) void refresh();
     }, 300);
   }
 
@@ -490,7 +746,7 @@
       );
       // 独立冲突窗口解决/放弃后:更新流程中交给 UpdateView 续跑,否则刷新主界面。
       conflictDoneUnlisten = await listen("conflict-done", () => {
-        if (!showUpdate && status) refresh();
+        if (!showUpdate && project) void refresh();
       });
     };
     init();
@@ -502,69 +758,23 @@
     };
   });
 
-  // 重新读取主仓库 + 各子仓库状态,重建 repos(只拉文件状态,不拉 diff)。
-  // 主仓 status 与冲突态探测互不依赖 → 并行;子仓列表来自主仓 status 返回值,只能随后拉。
-  async function reload() {
-    const [s, cs] = await Promise.all([
-      invoke<RepoStatus>("repo_status", { path }),
-      // 探测主仓库冲突态(进行中整合 / 未合并文件),供 banner 与重入;失败按无冲突处理。
-      invoke<ConflictState>("repo_conflict_state", { path }).catch(() => null),
+  // 先取完整快照再切换,打开失败时原项目仍可用。
+  async function readProject(next: Project) {
+    const [result, conflictState] = await Promise.all([
+      loadWorkspace(next),
+      next.roots.length
+        ? null
+        : invoke<ConflictState>("repo_conflict_state", {
+            path: next.path,
+          }).catch(() => null),
     ]);
-    status = s;
-    conflictState = cs;
-    const main = buildRepoView(
-      path,
-      repoLabel(path),
-      true,
-      null,
-      null,
-      s.branch,
-      s.ahead,
-      s.behind,
-      s.files,
-      s.conflicted,
-      s.integration,
-    );
-    const subs = await Promise.all(
-      s.submodules.map(async (sub) => {
-        let files: FileStatus[] = [];
-        let branch: string | null = null;
-        let ahead = 0;
-        let behind = 0;
-        let conflicted: string[] = [];
-        let integration: IntegrationKind = "None";
-        // 未初始化的子仓库没有 .git,无法读状态。
-        if (sub.status !== "Uninitialized") {
-          try {
-            const ss = await invoke<RepoStatus>("repo_status", {
-              path: joinPath(path, sub.path),
-            });
-            files = ss.files;
-            branch = ss.branch;
-            ahead = ss.ahead;
-            behind = ss.behind;
-            conflicted = ss.conflicted;
-            integration = ss.integration;
-          } catch {
-            // 子仓库读取失败(损坏等)时留空,不阻塞整体加载。
-          }
-        }
-        return buildRepoView(
-          joinPath(path, sub.path),
-          sub.path,
-          false,
-          sub.path,
-          sub.status,
-          branch,
-          ahead,
-          behind,
-          files,
-          conflicted,
-          integration,
-        );
-      }),
-    );
-    repos = [main, ...subs];
+    return { ...result, conflictState };
+  }
+
+  function applySnapshot(snapshot: Awaited<ReturnType<typeof readProject>>) {
+    repos = snapshot.repos;
+    conflictState = snapshot.conflictState;
+    workspaceWarnings = [...(project?.warnings ?? []), ...snapshot.warnings];
   }
 
   // ── 数据加载 ──
@@ -572,36 +782,40 @@
     showProjectPicker = !showProjectPicker;
   }
 
-  function handleProjectSelect(selectedPath: string) {
-    showProjectPicker = false;
-    openProject(selectedPath);
-  }
-
+  let loadVersion = 0;
   async function openProject(projectPath: string) {
-    path = projectPath;
-    await load();
-  }
-
-  async function load() {
-    if (!path.trim()) return;
+    const version = ++loadVersion;
     loading = true;
-    error = "";
-    status = null;
-    repos = [];
-    selectedRepoPath = null;
-    selectedFilePath = null;
-    selectedFile = null;
     try {
-      await invoke("check_git"); // git 不在 PATH 时给友好提示(Windows 不自带)
-      await reload();
-      // 启动文件监视(自动切仓:start_watch 内部会停旧启新)
-      invoke("start_watch", { path }).catch(() => {});
-      // 加载成功后保存到历史
-      await invoke("add_recent_project", { path });
-    } catch (e) {
-      error = String(e);
+      await invoke("check_git");
+      const next = await invoke<Project>("discover_project", {
+        path: projectPath,
+      });
+      const snapshot = await readProject(next);
+      if (version !== loadVersion) return;
+      if (!snapshot.repos.length) throw new Error(snapshot.warnings.join("\n"));
+      project = next;
+      applySnapshot(snapshot);
+      path = repos[0].path;
+      error = "";
+      clearFileSelection();
+      amendMode = false;
+      commitMessage = "";
+      commitMessages = {};
+      aiError = {};
+      commitResult = "";
+      showProjectPicker = false;
+      const paths = next.roots.length
+        ? next.roots.map((root) => root.path)
+        : [next.path];
+      await invoke("start_watch", { paths }).catch((e) =>
+        showToast("文件监听启动失败：" + e, "error"),
+      );
+      await invoke("add_recent_project", { path: next.path }).catch((e) =>
+        showToast("保存最近项目失败：" + e, "error"),
+      );
     } finally {
-      loading = false;
+      if (version === loadVersion) loading = false;
     }
   }
 
@@ -610,19 +824,28 @@
     const initLoad = async () => {
       try {
         const lastProject = await invoke<string | null>("get_last_project");
-        if (lastProject) {
+        if (lastProject && !loadVersion) {
           await openProject(lastProject);
         }
       } catch (e) {
-        console.error("无法加载上次项目:", e);
+        error = "无法加载上次项目：" + String(e);
       }
     };
     initLoad();
   });
 
   async function refresh() {
-    await reload();
-    await reconcileSelection();
+    if (!project || loading) return;
+    const version = ++loadVersion;
+    try {
+      const snapshot = await readProject(project);
+      if (version !== loadVersion) return;
+      applySnapshot(snapshot);
+      historyView?.refreshHistory();
+      await reconcileSelection();
+    } catch (e) {
+      if (version === loadVersion) error = String(e);
+    }
   }
 
   // 刷新后保持原选中文件并重新懒加载其 diff;若它已消失则清空选中。
@@ -631,22 +854,36 @@
     if (selectedRepoPath && selectedFilePath) {
       const repo = repos.find((r) => r.path === selectedRepoPath);
       if (repo) {
-        if (repo.unstaged.find((f) => f.path === selectedFilePath)) {
-          activeList = "unstaged";
-          await loadDiff(selectedRepoPath, selectedFilePath, "unstaged", true);
+        // 部分暂存时同一文件会出现在两边。仅在原列表已无此文件时切换。
+        if (repo[activeList].some((f) => f.path === selectedFilePath)) {
+          await loadDiff(selectedRepoPath, selectedFilePath, activeList, true);
           return;
         }
-        if (repo.staged.find((f) => f.path === selectedFilePath)) {
-          activeList = "staged";
-          await loadDiff(selectedRepoPath, selectedFilePath, "staged", true);
+        const other = activeList === "staged" ? "unstaged" : "staged";
+        if (repo[other].some((f) => f.path === selectedFilePath)) {
+          activeList = other;
+          selectedLines = new Map();
+          await loadDiff(selectedRepoPath, selectedFilePath, other);
           return;
         }
       }
     }
+    clearFileSelection();
+  }
+
+  function selectRoot(repoPath: string) {
+    if (!workspace || path === repoPath || amendMode || operating) return;
+    path = repoPath;
+    clearFileSelection();
+  }
+
+  function clearFileSelection() {
+    diffRequest++;
     selectedRepoPath = null;
     selectedFilePath = null;
     selectedFile = null;
     selectedLines = new Map();
+    diffLoading = false;
   }
 
   async function selectFile(
@@ -654,6 +891,7 @@
     entry: FileEntry,
     list: "unstaged" | "staged",
   ) {
+    selectRoot(repoPath);
     selectedRepoPath = repoPath;
     selectedFilePath = entry.path;
     activeList = list;
@@ -671,6 +909,7 @@
     list: "unstaged" | "staged",
     keepStale = false,
   ) {
+    const request = ++diffRequest;
     const prev = keepStale ? selectedFile : null;
     if (!keepStale) diffLoading = true;
     try {
@@ -682,13 +921,16 @@
         path: repoPath,
         file: filePath,
       });
+      if (request !== diffRequest) return;
       selectedFile = next;
       if (keepStale && !sameDiff(prev, next)) selectedLines = new Map();
     } catch (e) {
+      if (request !== diffRequest) return;
       error = String(e);
       selectedFile = null;
+      selectedLines = new Map();
     } finally {
-      if (!keepStale) diffLoading = false;
+      if (request === diffRequest) diffLoading = false;
     }
   }
 
@@ -789,15 +1031,15 @@
   }
 
   async function discardPaths(repoPath: string, paths: string[]) {
-    if (paths.length === 0) return;
+    if (operating || paths.length === 0) return;
     const msg =
       paths.length === 1
         ? `确定丢弃 ${paths[0]} 的改动?（stash 保存可找回）`
         : `确定丢弃这 ${paths.length} 个文件的改动?（stash 保存可找回）`;
-    if (!(await ask(msg, { title: "丢弃改动", kind: "warning" }))) return;
     operating = true;
-    error = "";
     try {
+      if (!(await ask(msg, { title: "丢弃改动", kind: "warning" }))) return;
+      error = "";
       const undo = await invoke("repo_discard", {
         path: repoPath,
         files: paths,
@@ -814,37 +1056,56 @@
     }
   }
 
-  // amend:勾选时预填主仓库上次 message;仅修改主仓库上次提交。
+  // 异步预填期间可能已取消、重新进入 amend 或手动修改了信息。
+  let amendRequest = 0;
+  let draftBeforeAmend = "";
   async function toggleAmend(checked: boolean) {
+    const request = ++amendRequest;
     amendMode = checked;
     if (checked) {
+      const target = path;
+      draftBeforeAmend = commitMessage;
+      commitMessage = "";
       try {
-        commitMessage = await invoke<string>("repo_commit_message", {
-          path,
+        const message = await invoke<string>("repo_commit_message", {
+          path: target,
           sha: "HEAD",
         });
+        if (
+          request === amendRequest &&
+          amendMode &&
+          path === target &&
+          !commitMessage
+        )
+          commitMessage = message;
       } catch (e) {
+        if (request !== amendRequest || !amendMode || path !== target) return;
         error = String(e);
         amendMode = false;
+        commitMessage = draftBeforeAmend;
       }
     } else {
-      commitMessage = "";
+      commitMessage = draftBeforeAmend;
     }
   }
 
   async function doAmend() {
-    if (!commitMessage.trim()) return;
-    // 提交前检查(amend 仅主仓)。
-    if (!(await runPrecommitCheck([path]))) return;
+    if (operating || !amendMode || !activeRepo || !commitMessage.trim()) return;
+    const target = path;
     operating = true;
     error = "";
     commitResult = "";
     const message = commitMessage;
     try {
-      await invoke<string>("repo_commit", { path, message, amend: true });
-      commitMessage = "";
+      if (!(await runPrecommitCheck([target])) || target !== path) return;
+      await invoke<string>("repo_commit", {
+        path: target,
+        message,
+        amend: true,
+      });
+      commitMessage = draftBeforeAmend;
       amendMode = false;
-      commitResult = "已修改主仓库上次提交";
+      commitResult = "已修改" + amendLabel + "上次提交";
       await refresh();
     } catch (e) {
       error = String(e);
@@ -931,71 +1192,50 @@
     });
   }
 
-  // 提交所有有暂存改动的仓库。
-  // - 启用 AI 且非 amend:每仓库用各自 commitMessages[path](空则跳过)
-  // - 否则(未启用 / amend):所有仓库共用 commitMessage(原逻辑,零改动)
+  // 固定本次提交的仓库和消息。先提交深层子模块,再提交父仓。
   async function doCommit() {
-    const targets = [...stagedRepos].sort(
-      (a, b) => Number(a.isMain) - Number(b.isMain),
-    );
-
-    // 提交前检查:有警告弹框,取消则中止(对标 WebStorm)。
-    if (!(await runPrecommitCheck(targets.map((r) => r.path)))) return;
-
-    if (aiEnabled && !amendMode) {
-      if (totalStaged === 0) return;
-      operating = true;
-      error = "";
-      commitResult = "";
-      try {
-        let count = 0;
-        for (const r of targets) {
-          const message = commitMessages[r.path] ?? "";
-          if (!message.trim()) continue;
-          await invoke<string>("repo_commit", {
-            path: r.path,
-            message,
-            amend: false,
-          });
-          count++;
-        }
-        if (count === 0) {
-          commitResult = "没有可提交的信息(请先填写或生成提交信息)";
-        } else {
-          commitMessages = {};
-          aiError = {};
-          commitResult = `已提交 ${count} 个仓库`;
-          await refresh();
-          if (commitThenPush) await pushAfterCommit(targets);
-        }
-      } catch (e) {
-        error = String(e);
-      } finally {
-        operating = false;
-      }
+    if (operating || amendMode || !totalStaged) return;
+    const targets = stagedRepos
+      .map((repo) => ({
+        repo,
+        message: aiEnabled ? (commitMessages[repo.path] ?? "") : commitMessage,
+      }))
+      .filter(({ message }) => message.trim())
+      .sort((a, b) => b.repo.depth - a.repo.depth);
+    if (!targets.length) {
+      commitResult = "没有可提交的信息(请先填写或生成提交信息)";
       return;
     }
-
-    // ── 原逻辑:未启用 AI / amend 模式 ──
-    if (totalStaged === 0 || !commitMessage.trim()) return;
     operating = true;
     error = "";
     commitResult = "";
-    const message = commitMessage;
+    const committed: RepoView[] = [];
     try {
-      for (const r of targets) {
-        await invoke<string>("repo_commit", {
-          path: r.path,
-          message,
-          amend: false,
-        });
+      if (!(await runPrecommitCheck(targets.map(({ repo }) => repo.path))))
+        return;
+      for (const { repo, message } of targets) {
+        try {
+          await invoke<string>("repo_commit", {
+            path: repo.path,
+            message,
+            amend: false,
+          });
+        } catch (e) {
+          error = repo.label + " 提交失败：" + String(e);
+          break;
+        }
+        committed.push(repo);
+        if (aiEnabled) {
+          delete commitMessages[repo.path];
+          delete aiError[repo.path];
+        }
       }
-      commitMessage = "";
-      commitResult = `已提交 ${targets.length} 个仓库`;
+      const completed = committed.length === targets.length;
+      if (completed && !aiEnabled) commitMessage = "";
+      if (committed.length)
+        commitResult = "已提交 " + committed.length + " 个仓库";
       await refresh();
-      if (commitThenPush) await pushAfterCommit(targets);
-    } catch (e) {
-      error = String(e);
+      if (completed && commitThenPush) await pushAfterCommit(committed);
     } finally {
       operating = false;
     }
@@ -1025,11 +1265,14 @@
   // ── 子仓库管理(在主仓库执行 git submodule ...) ──
   // 同步子仓库 URL 配置(git submodule sync)。
   async function syncSubmodule(repo: RepoView) {
-    if (!repo.subRelPath) return;
+    if (!repo.parentPath || !repo.subRelPath) return;
     operating = true;
     error = "";
     try {
-      await invoke("repo_submodule_sync", { path, subPath: repo.subRelPath });
+      await invoke("repo_submodule_sync", {
+        path: repo.parentPath,
+        subPath: repo.subRelPath,
+      });
       await refresh();
     } catch (e) {
       error = String(e);
@@ -1039,50 +1282,37 @@
   }
 
   // ── 远程操作 ──
-  // 全部更新:主仓库整合 + 各子仓库在各自当前分支更新。
-  async function openUpdateAll() {
-    if (!status) return;
-    updateSubmodules = status.submodules;
-    updateTitle = "全部更新";
-    updateSubsOnly = false;
+  // 单仓项目先走主仓整合。工作区和行内操作按清单依次处理,父仓排在子模块前。
+  async function openUpdate(
+    targets: RepoView[],
+    title: string,
+    includeMain = false,
+  ) {
+    if (operating || showUpdate) return;
+    updateSubmodules = targets.filter(
+      (repo) => repo.subStatus !== "Unavailable",
+    );
+    if (!includeMain && !updateSubmodules.length) return;
+    updateTitle = title;
+    updateSubsOnly = !includeMain;
     error = "";
     await triggerUpdate(path);
   }
 
-  // 仅更新主仓库(弹层不带子仓库)。
-  async function openUpdateMain() {
-    updateSubmodules = [];
-    updateTitle = "更新主仓库";
-    updateSubsOnly = false;
-    error = "";
-    await triggerUpdate(path);
+  function openUpdateAll() {
+    return openUpdate(workspace ? repos : submodules, "全部更新", !workspace);
   }
 
-  // 顶部「更新子仓库」:对所有子仓库按状态自动分流(未初始化→init,已初始化→on-branch 更新),不动主仓。
-  async function openUpdateSubs() {
-    if (!status) return;
-    updateSubmodules = status.submodules;
-    updateTitle = "更新子仓库";
-    updateSubsOnly = true;
-    error = "";
-    await triggerUpdate(path);
-  }
-
-  // 行内「更新」:单个子仓在当前分支更新,复用 UpdateView 冲突流程。
-  async function openUpdateSub(repo: RepoView) {
-    if (!status || !repo.subRelPath) return;
-    const sub = status.submodules.find((s) => s.path === repo.subRelPath);
-    if (!sub) return;
-    updateSubmodules = [sub];
-    updateTitle = `更新子仓库 · ${repo.label}`;
-    updateSubsOnly = true;
-    error = "";
-    await triggerUpdate(path);
+  function openUpdateRepo(repo: RepoView) {
+    return repo.isMain
+      ? openUpdate([], "更新主仓库", true)
+      : openUpdate([repo], "更新 · " + repo.label);
   }
 
   // 统一更新入口:读 silent_update 设置,开启则后台静默执行,否则弹 UpdateView。
   // updateSubmodules / updateTitle / updateSubsOnly 已由调用方设置好。
   async function triggerUpdate(targetPath: string) {
+    operating = true;
     try {
       const s = await invoke<{ silent_update: boolean }>("get_settings");
       if (s.silent_update) {
@@ -1097,19 +1327,49 @@
     } catch {
       // 读设置失败:退回到弹窗模式
     }
+    operating = false;
     showUpdate = true;
   }
 
   // 静默更新:后台执行,不弹 UpdateView。成功 toast 提示;失败 toast 报错;
-  // 冲突仍弹 UpdateView(其 onMount 会通过 resume_conflicts 进冲突解决)。
+  // 冲突时弹 UpdateView,根据目标仓库的冲突状态续跑。
   async function silentUpdateRun(opts: {
     path: string;
-    submodules: { name: string; path: string; status: string }[];
+    submodules: UpdateTarget[];
     subsOnly: boolean;
     title: string;
   }) {
     operating = true;
-    showToast(opts.title + "…", "info", 0);
+    let cancelled = false;
+    let activeOpId = "";
+    const progressToastId = ++toastSeq;
+
+    function cancelSilentUpdate() {
+      if (cancelled) return;
+      cancelled = true;
+      toast = {
+        id: progressToastId,
+        message: `正在取消${opts.title}…`,
+        kind: "info",
+        duration: 0,
+        closable: false,
+      };
+      if (activeOpId) void invoke("cancel_op", { opId: activeOpId });
+    }
+
+    function showProgress(message: string) {
+      if (cancelled) return;
+      toast = {
+        id: progressToastId,
+        message,
+        kind: "info",
+        duration: 0,
+        closable: false,
+        action: { label: "取消", onAction: cancelSilentUpdate },
+      };
+    }
+
+    showProgress(opts.title + "…");
     let strategy: "Merge" | "Rebase" = "Merge";
     let ignoreWhitespace = true;
     try {
@@ -1133,21 +1393,39 @@
 
     try {
       // 主仓更新(仅子仓模式跳过)。
-      if (!opts.subsOnly) {
-        const outcome = await invoke<
+      if (!opts.subsOnly && !cancelled) {
+        activeOpId = crypto.randomUUID();
+        let outcome:
           | "AlreadyUpToDate"
           | "Resolved"
           | { FastForwarded: { commits: number } }
           | { Integrated: { commits: number; strategy: string } }
           | { Conflicted: { files: string[]; autostash: unknown } }
           | { StashRestoreConflict: { files: string[] } }
-          | { SubmoduleSyncFailed: { error: string } }
-        >("execute_update", {
-          path: opts.path,
-          opId: crypto.randomUUID(),
-          options,
-        });
-        if (typeof outcome === "object" && "Conflicted" in outcome) {
+          | { SubmoduleSyncFailed: { error: string } };
+        try {
+          outcome = await invoke("execute_update", {
+            path: opts.path,
+            opId: activeOpId,
+            options,
+          });
+        } catch (e) {
+          if (cancelled && String(e) === "操作已取消") {
+            showToast("已取消更新", "info", 2500);
+            return;
+          }
+          throw e;
+        } finally {
+          activeOpId = "";
+        }
+        if (cancelled) {
+          showToast("已取消更新", "info", 2500);
+          return;
+        }
+        if (
+          typeof outcome === "object" &&
+          ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
+        ) {
           // 主仓冲突:弹 UpdateView 走冲突解决。
           closeToast();
           showUpdate = true;
@@ -1161,52 +1439,54 @@
       }
 
       // 逐个更新子仓(同 UpdateView.processSubmodulesFrom 逻辑)。
-      for (const sub of opts.submodules) {
-        if (sub.status === "Uninitialized") {
-          try {
-            await invoke("repo_submodule_update", {
-              path: opts.path,
-              subPath: sub.path,
-            });
-            lines.push(`${sub.path}:已初始化`);
-          } catch (e) {
-            lines.push(`${sub.path}:初始化失败 ${String(e)}`);
-            hasWarn = true;
+      for (const [index, sub] of opts.submodules.entries()) {
+        if (cancelled) break;
+        const progressLabel =
+          opts.submodules.length > 1
+            ? `${opts.title} (${index + 1}/${opts.submodules.length} · ${sub.label})…`
+            : `${opts.title}…`;
+        showProgress(progressLabel);
+        activeOpId = crypto.randomUUID();
+        try {
+          const r = await updateTarget(sub, options, activeOpId);
+          if (cancelled) break;
+          if (typeof r === "object" && !("Updated" in r)) {
+            // 主仓及之前的目标已经处理完毕,弹窗从当前冲突仓开始续跑。
+            updateSubmodules = opts.submodules.slice(index);
+            updateSubsOnly = true;
+            if (lines.length)
+              showToast(lines.join("\n"), hasWarn ? "error" : "info", 6000);
+            else closeToast();
+            showUpdate = true;
+            return;
           }
-          continue;
+          const d = describeSubResult(r);
+          lines.push(sub.label + "：" + d);
+          if (d.includes("跳过")) hasWarn = true;
+        } catch (e) {
+          if (cancelled && String(e) === "操作已取消") break;
+          lines.push(sub.label + "：更新失败 " + String(e));
+          hasWarn = true;
+        } finally {
+          activeOpId = "";
         }
-        const r = await invoke<
-          | "UpToDate"
-          | "SyncedToRecorded"
-          | "SkippedNoUpstream"
-          | { Updated: { commits: number } }
-          | {
-              Conflicted: {
-                repo_path: string;
-                files: string[];
-                autostash: unknown;
-              };
-            }
-          | { StashConflict: { repo_path: string; files: string[] } }
-        >("repo_update_submodule_on_branch", {
-          path: opts.path,
-          subPath: sub.path,
-          options,
-        });
-        if (typeof r === "object" && "Conflicted" in r) {
-          // 子仓冲突:弹 UpdateView(其会重跑,主仓 AlreadyUpToDate,冲突子仓进 ConflictView)。
-          closeToast();
-          showUpdate = true;
-          return;
-        }
-        const d = describeSubResult(r);
-        lines.push(`${sub.path}:${d}`);
-        if (d.includes("跳过") || d.includes("冲突")) hasWarn = true;
+      }
+
+      if (cancelled) {
+        showToast(
+          lines.length
+            ? `已取消剩余更新（已完成 ${lines.length} 项）:\n` +
+                lines.join("\n")
+            : "已取消更新",
+          "info",
+          lines.length ? 5000 : 2500,
+        );
+        return;
       }
 
       showToast(
         (hasWarn ? "更新完成(有警告):\n" : "更新完成:\n") + lines.join("\n"),
-        "success",
+        hasWarn ? "error" : "success",
         hasWarn ? 6000 : 3500,
       );
     } catch (e) {
@@ -1262,10 +1542,14 @@
   ): string {
     if (typeof r === "string") {
       switch (r) {
+        case "Initialized":
+          return "已初始化";
         case "UpToDate":
           return "已是最新";
         case "SyncedToRecorded":
           return "已同步到记录提交";
+        case "SkippedDetached":
+          return "跳过:游离 HEAD";
         case "SkippedNoUpstream":
           return "跳过:无上游分支";
         default:
@@ -1329,8 +1613,18 @@
   // 全部推送:遍历主仓库 + 各子仓库,各自 push,逐个汇总(无 upstream / 失败不中断)。
   // 被拒于"远端领先"的仓收集成队列,批量推送结束后逐个「更新后推送」。
   async function doPushAll() {
-    if (repos.length === 0) return;
+    if (operating || showUpdate || repos.length === 0) return;
     operating = true;
+    try {
+      await pushAllRepos();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      operating = false;
+    }
+  }
+
+  async function pushAllRepos() {
     error = "";
     // 预读静默设置:静默模式下 NonFastForward 仓由后台更新+推送,
     // 不生成"远端领先"中间行,顶部提示改由 toast 汇总最终结果。
@@ -1343,7 +1637,7 @@
     }
     const lines: string[] = [];
     const rejected: RepoView[] = [];
-    for (const r of repos) {
+    for (const r of [...initializedRepos].sort((a, b) => b.depth - a.depth)) {
       try {
         const out = await invoke<PushOutcome>("repo_push", { path: r.path });
         if (out === "NonFastForward") {
@@ -1357,7 +1651,6 @@
         lines.push(`${r.label}：推送失败 ${String(e)}`);
       }
     }
-    operating = false;
     await refresh();
     if (rejected.length === 0) {
       // 无远端领先:底部 toast 显示推送结果(失败→error,成功→success)。
@@ -1397,11 +1690,54 @@
     rejected: RepoView[],
     lines: string[],
   ) {
-    showToast("正在更新后推送…", "info", 0);
+    let cancelled = false;
+    let activeOpId = "";
+    const progressToastId = ++toastSeq;
+
+    function cancelBatch() {
+      if (cancelled) return;
+      cancelled = true;
+      toast = {
+        id: progressToastId,
+        message: "正在取消更新后推送…",
+        kind: "info",
+        duration: 0,
+        closable: false,
+      };
+      if (activeOpId) void invoke("cancel_op", { opId: activeOpId });
+    }
+
+    function showProgress(message: string) {
+      if (cancelled) return;
+      toast = {
+        id: progressToastId,
+        message,
+        kind: "info",
+        duration: 0,
+        closable: false,
+        action: { label: "取消", onAction: cancelBatch },
+      };
+    }
+
+    showProgress("正在更新后推送…");
     const resultLines: string[] = [];
     let conflictHit = false;
-    for (const repo of rejected) {
-      const line = await silentUpdateThenPushOne(repo);
+    for (const [index, repo] of rejected.entries()) {
+      if (cancelled) break;
+      showProgress(
+        rejected.length > 1
+          ? `正在更新后推送 (${index + 1}/${rejected.length} · ${repo.label})…`
+          : "正在更新后推送…",
+      );
+      const opId = crypto.randomUUID();
+      activeOpId = opId;
+      let line: string | null;
+      try {
+        line = await silentUpdateThenPushOne(repo, opId, () => cancelled);
+      } finally {
+        activeOpId = "";
+      }
+      if (cancelled) break;
       if (line === null) {
         // 冲突:UpdateView 已弹出,停止批量(避免连环弹窗)。
         resultLines.push(`${repo.label}：冲突,已打开解决窗口`);
@@ -1411,7 +1747,16 @@
       resultLines.push(`${repo.label}：${line}`);
     }
     closeToast();
-    if (conflictHit) {
+    if (cancelled) {
+      const all = lines.concat(resultLines);
+      showToast(
+        all.length
+          ? "已取消剩余更新后推送:\n" + all.join("\n")
+          : "已取消更新后推送",
+        "info",
+        all.length ? 5000 : 2500,
+      );
+    } else if (conflictHit) {
       // 冲突弹窗已开,部分结果以 toast 提示(解决后 UpdateView 有自己的结果汇总)。
       showToast(
         "部分推送结果:\n" + lines.concat(resultLines).join("\n"),
@@ -1434,6 +1779,8 @@
   // 返回结果行;冲突返回 null(调用方应停止批量)。
   async function silentUpdateThenPushOne(
     repo: RepoView,
+    opId: string,
+    isCancelled: () => boolean,
   ): Promise<string | null> {
     let strategy: "Merge" | "Rebase" = "Merge";
     let ignoreWhitespace = true;
@@ -1464,27 +1811,30 @@
         | { SubmoduleSyncFailed: { error: string } }
       >("execute_update", {
         path: repo.path,
-        opId: crypto.randomUUID(),
+        opId,
         options,
       });
-      if (typeof outcome === "object" && "Conflicted" in outcome) {
+      if (isCancelled()) return "已取消";
+      if (
+        typeof outcome === "object" &&
+        ("Conflicted" in outcome || "StashRestoreConflict" in outcome)
+      ) {
         // 冲突:弹 UpdateView(pushAfterSuccess=true,解决后自动推送)。
         // 清空 pushQueue 避免UpdateView onFinished 推进连环弹窗。
         pushQueue = [];
-        pushAfterSuccess = true;
-        pushTargetPath = repo.path;
-        updateSubmodules = [];
-        updateTitle = `更新后推送 · ${repo.label}`;
-        updateSubsOnly = false;
-        showUpdate = true;
+        openUpdateThenPush(repo);
         return null;
       }
+      if (typeof outcome === "object" && "SubmoduleSyncFailed" in outcome)
+        return `子仓库同步失败，已停止推送：${outcome.SubmoduleSyncFailed.error}`;
       // 更新成功 → 推送。
       const r = await invoke<PushOutcome>("repo_push", { path: repo.path });
       if (r === "Success") return "更新后推送成功";
-      if (r === "NoUpstream") return "更新成功,但无 upstream 未推送";
-      return "更新成功,但推送时远端再次领先";
+      if (r === "NoUpstream")
+        return "更新成功，推送失败，当前分支没有 upstream";
+      return "更新成功，推送失败，远端再次领先";
     } catch (e) {
+      if (isCancelled() && String(e) === "操作已取消") return "已取消";
       return `失败:${String(e)}`;
     }
   }
@@ -1567,9 +1917,20 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && (showMore = false)} />
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key !== "Escape") return;
+    if (e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+    if (showMore) showMore = false;
+    else if (compareResult) {
+      if (!cmpActionBusy) compareResult = null;
+    } else if (branchDiff) branchDiff = null;
+  }}
+/>
 
 <main>
+  <div class="titlebar-drag-region" data-tauri-drag-region></div>
+
   <!-- ── 项目选择器覆盖层 ── -->
   {#if showProjectPicker}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1578,14 +1939,10 @@
       role="dialog"
       aria-modal="true"
       tabindex="-1"
-      onclick={toggleProjectPicker}
+      onclick={(e) => e.target === e.currentTarget && toggleProjectPicker()}
       onkeydown={(e) => e.key === "Escape" && toggleProjectPicker()}
     >
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="picker-modal" onclick={(e) => e.stopPropagation()}>
-        <ProjectPicker onselect={handleProjectSelect} />
-      </div>
+      <ProjectPicker onselect={openProject} />
     </div>
   {/if}
 
@@ -1595,166 +1952,243 @@
   <!-- ── git 凭据询问弹框(git / ssh 需要账号密码时由后端推送) ── -->
   <AskpassDialog />
 
-  <!-- ── 顶栏 ── -->
-  <header class="topbar">
-    <span class="logo">GitSail</span>
-    <div class="path-bar">
-      {#if status}
-        <button
-          class="current-path"
-          onclick={toggleProjectPicker}
-          disabled={loading}
-          title="点击切换项目 · {path}">{repoLabel(path)}</button
-        >
-        <button
-          class="btn-refresh"
-          onclick={refresh}
-          disabled={loading || operating}
-          title="刷新所有仓库（含子仓库的外部改动）">↻</button
-        >
-      {:else}
-        <button
-          class="current-path-empty"
-          onclick={toggleProjectPicker}
-          disabled={loading}>选择项目…</button
-        >
-      {/if}
-    </div>
-    {#if status}
-      <div class="remote-actions">
-        <!-- 日常主操作常驻可见,不埋进菜单 -->
-        <button
-          class="btn-remote"
-          disabled={loading || operating}
-          title="更新主仓库，并把各子仓库拉取到各自远程最新"
-          onclick={openUpdateAll}>全部更新</button
-        >
-        <button
-          class="btn-remote"
-          disabled={loading || operating || !repos.some((r) => r.ahead > 0)}
-          title="推送主仓库及各子仓库到各自远程"
-          onclick={doPushAll}>全部推送</button
-        >
-        <!-- 次要操作收进「⋯ 更多」,给顶栏减负 -->
-        <div class="more-wrap">
+  <!-- ── 顶栏 / 标签栏（透明赛博主题下融合为指挥桥）── -->
+  <div
+    class="command-deck"
+    class:cyber-busy={loading || operating || generating}
+    data-tauri-drag-region
+  >
+    <header class="topbar" data-tauri-drag-region="deep">
+      <span class="logo" class:logo-glitch={logoGlitch}>GitSail</span>
+      <div class="path-bar">
+        {#if project}
+          <button
+            class="current-path"
+            onclick={toggleProjectPicker}
+            disabled={loading || operating || generating}
+            title="点击切换项目 · {project.path}"
+            >{repoLabel(project.path)}{workspace
+              ? " · " +
+                (repos.length - submodules.length) +
+                " 个仓库" +
+                (submodules.length
+                  ? " · " + submodules.length + " 个子模块"
+                  : "")
+              : ""}</button
+          >
+          <button
+            class="btn-refresh"
+            onclick={() => {
+              pulseLogo();
+              refresh();
+            }}
+            disabled={loading || operating}
+            title="刷新所有仓库（含子仓库的外部改动）">↻</button
+          >
+        {:else}
+          <button
+            class="current-path-empty"
+            onclick={toggleProjectPicker}
+            disabled={loading}>选择项目…</button
+          >
+        {/if}
+      </div>
+      {#if project && repos.length}
+        <div class="remote-actions">
+          <!-- 日常主操作常驻可见,不埋进菜单 -->
           <button
             class="btn-remote"
-            class:active={showMore}
             disabled={loading || operating}
-            title="更多操作：更新子仓库 / Stash / Tags"
-            onclick={() => (showMore = !showMore)}>⋯ 更多</button
+            title="将各仓库更新到各自远程最新提交"
+            onclick={openUpdateAll}>全部更新</button
           >
-          {#if showMore}
-            <!-- 点击空白处关闭菜单 -->
+          <button
+            class="btn-remote"
+            disabled={loading || operating || !repos.some((r) => r.ahead > 0)}
+            title="将各仓库推送到各自远程"
+            onclick={doPushAll}>全部推送</button
+          >
+          <!-- 次要操作收进「⋯ 更多」,给顶栏减负 -->
+          <div class="more-wrap">
             <button
-              class="more-backdrop"
-              aria-label="关闭菜单"
-              tabindex="-1"
-              onclick={() => (showMore = false)}
-            ></button>
-            <div class="more-menu" role="menu">
+              class="btn-remote"
+              class:active={showMore}
+              disabled={loading || operating}
+              title="更多操作：Stash / Tags / 远程仓库"
+              onclick={() => (showMore = !showMore)}>⋯ 更多</button
+            >
+            {#if showMore}
+              <!-- 点击空白处关闭菜单 -->
               <button
-                class="more-item"
-                role="menuitem"
-                disabled={subCount === 0}
-                title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
-                onclick={() => {
-                  showMore = false;
-                  openUpdateSubs();
-                }}>更新子仓库</button
-              >
-              <button
-                class="more-item"
-                role="menuitem"
-                title="储藏管理：把工作区改动暂存起来，或应用/弹出/丢弃已有储藏（git stash）"
-                onclick={() => {
-                  showMore = false;
-                  showStash = true;
-                }}>Stash</button
-              >
-              <button
-                class="more-item"
-                role="menuitem"
-                title="标签管理：列出/删除/推送 tag，或在 HEAD 创建 tag（git tag）"
-                onclick={() => {
-                  showMore = false;
-                  showTags = true;
-                }}>Tags</button
-              >
-              <button
-                class="more-item"
-                role="menuitem"
-                title="远程仓库管理：添加/修改/删除 remote（git remote）"
-                onclick={() => {
-                  showMore = false;
-                  showRemotes = true;
-                }}>管理远程仓库</button
-              >
-              <button
-                class="more-item"
-                role="menuitem"
-                title="清理未跟踪文件：预览并删除工作区里未跟踪的文件（git clean，不含被忽略的文件）"
-                onclick={() => {
-                  showMore = false;
-                  showClean = true;
-                }}>清理未跟踪文件</button
-              >
-            </div>
-          {/if}
+                class="more-backdrop"
+                aria-label="关闭菜单"
+                tabindex="-1"
+                onclick={() => (showMore = false)}
+              ></button>
+              <div class="more-menu" role="menu">
+                {#if !workspace || submodules.length}
+                  <button
+                    class="more-item"
+                    role="menuitem"
+                    disabled={!submodules.some(
+                      (repo) => repo.subStatus !== "Unavailable",
+                    )}
+                    title="未初始化的子仓库执行 init，已初始化的在各自当前分支更新（留在原分支）"
+                    onclick={() => {
+                      showMore = false;
+                      openUpdate(submodules, "更新子仓库");
+                    }}>更新子仓库</button
+                  >
+                {/if}
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="储藏管理：把工作区改动暂存起来，或应用/弹出/丢弃已有储藏（git stash）"
+                  onclick={() => {
+                    showMore = false;
+                    showStash = true;
+                  }}>Stash</button
+                >
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="标签管理：列出/删除/推送 tag，或在 HEAD 创建 tag（git tag）"
+                  onclick={() => {
+                    showMore = false;
+                    showTags = true;
+                  }}>Tags</button
+                >
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="远程仓库管理：添加/修改/删除 remote（git remote）"
+                  onclick={() => {
+                    showMore = false;
+                    showRemotes = true;
+                  }}>管理远程仓库</button
+                >
+                <button
+                  class="more-item"
+                  disabled={!activeRepo}
+                  role="menuitem"
+                  title="清理未跟踪文件：预览并删除工作区里未跟踪的文件（git clean，不含被忽略的文件）"
+                  onclick={() => {
+                    showMore = false;
+                    showClean = true;
+                  }}>清理未跟踪文件</button
+                >
+              </div>
+            {/if}
+          </div>
         </div>
-      </div>
-    {/if}
-    <button
-      class="btn-settings"
-      onclick={() => (showSettings = true)}
-      title="设置:更新策略等全局配置"
-      aria-label="设置">⚙</button
-    >
-  </header>
+      {/if}
+      <button
+        class="btn-settings"
+        onclick={() => (showSettings = true)}
+        title="设置:更新策略等全局配置"
+        aria-label="设置">⚙</button
+      >
+    </header>
 
-  <!-- ── 标签栏 ── -->
-  <nav class="tab-bar">
-    <button
-      class="tab-btn"
-      class:tab-active={tab === "changes"}
-      onclick={() => (tab = "changes")}
-      title="Changes:查看各仓库工作区改动,暂存/丢弃文件并统一提交"
-    >
-      Changes
-    </button>
-    <button
-      class="tab-btn"
-      class:tab-active={tab === "history"}
-      onclick={() => (tab = "history")}
-      title="History:浏览提交历史与分支图,查看每个提交的文件改动"
-    >
-      History
-    </button>
-  </nav>
+    <!-- ── 标签栏 ── -->
+    <nav class="tab-bar">
+      <button
+        class="tab-btn"
+        class:tab-active={tab === "changes"}
+        onclick={() => (tab = "changes")}
+        title="Changes:查看各仓库工作区改动,暂存/丢弃文件并统一提交"
+      >
+        Changes
+      </button>
+      <button
+        class="tab-btn"
+        class:tab-active={tab === "history"}
+        onclick={() => (tab = "history")}
+        title="History:浏览提交历史与分支图,查看每个提交的文件改动"
+      >
+        History
+      </button>
+      {#if project && activeRepo}
+        <button
+          class="repo-branch-btn tab-branch-btn"
+          onclick={() => (branchPickerRepo = activeRepo!.path)}
+          title="当前分支:点击切换分支、合并或变基"
+        >
+          {#if activeRepo.branch != null}
+            <span class="repo-branch" title={activeRepo.branch}
+              >{activeRepo.branch}</span
+            >
+            {#if activeRepo.ahead > 0}<span class="badge ahead"
+                >↑{activeRepo.ahead}</span
+              >{/if}
+            {#if activeRepo.behind > 0}<span class="badge behind"
+                >↓{activeRepo.behind}</span
+              >{/if}
+          {:else}
+            <span class="repo-branch detached">(detached)</span>
+          {/if}
+        </button>
+      {/if}
+      {#if workspace}
+        <label class="root-picker">
+          当前仓库
+          <select
+            value={path}
+            onchange={(e) => selectRoot(e.currentTarget.value)}
+            disabled={operating ||
+              amendMode ||
+              loading ||
+              !initializedRepos.length}
+            title={path}
+          >
+            {#if !activeRepo}<option value={path} disabled>仓库不可用</option
+              >{/if}
+            {#each initializedRepos as repo (repo.path)}
+              <option value={repo.path}>{repo.label}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+    </nav>
+  </div>
 
+  {#if workspaceWarnings.length}
+    <pre class="error">{workspaceWarnings.join("\n")}</pre>
+  {/if}
   {#if tab === "changes"}
     {#if error}
       <pre class="error">{error}</pre>
     {/if}
 
-    {#if status}
+    {#if project}
       {#if inConflict && conflictState}
         <div class="conflict-banner" role="alert">
           <span class="cb-icon">⚠</span>
           <span class="cb-text">
             {#if conflictState.kind !== "None"}
               {INTEGRATION_LABEL[conflictState.kind]}进行中
+            {:else if conflictState.autostash}
+              自动储藏还原中
             {:else}
-              还原暂存改动时发生冲突
+              工作区有未合并的文件
             {/if}
-            · {conflictState.files.length} 个冲突文件
+            {#if conflictState.files.length}
+              · {conflictState.files.length} 个冲突文件
+            {/if}
           </span>
           <button
             class="cb-btn cb-resolve"
             onclick={() => openConflictResolution()}
             title="进入冲突解决界面逐个处理"
           >
-            解决冲突
+            {conflictState.files.length
+              ? "解决冲突"
+              : conflictState.kind === "None"
+                ? "完成还原"
+                : "继续整合"}
           </button>
           <button
             class="cb-btn cb-abort"
@@ -1773,7 +2207,7 @@
         <div class="conflict-banner" role="alert">
           <span class="cb-icon">⚠</span>
           <span class="cb-text">
-            子仓库「{sub.label}」·
+            {sub.parentPath ? "子模块" : "仓库"}「{sub.label}」·
             {#if sub.conflicted.length > 0}
               {sub.conflicted.length} 个冲突文件
             {:else}
@@ -1791,7 +2225,11 @@
       {/each}
       <div class="split">
         <!-- ── 左侧:主仓库 + 各子仓库,每个都能独立暂存/提交 ── -->
-        <aside class="file-list">
+        <aside
+          class="file-list"
+          class:workspace
+          style={fileListWidth !== null ? `width:${fileListWidth}px` : ""}
+        >
           <div class="repo-scroll">
             <!-- 未暂存区:各仓库分组(含仓库操作按钮) + 未暂存目录树 -->
             <section class="zone">
@@ -1801,16 +2239,24 @@
                 <span class="zone-badge">{totalUnstaged}</span>
               </h2>
               {#each repos as repo (repo.path)}
-                <div class="repo-group">
+                <div
+                  class="repo-group"
+                  class:module={workspace && repo.parentPath !== null}
+                  style:--depth={repo.depth}
+                >
                   <div class="repo-grouphead">
-                    {#if repo.isMain}
+                    {#if workspace && !repo.parentPath}
+                      <span class="repo-title" title={repo.path}
+                        >{repo.label}</span
+                      >
+                    {:else if repo.isMain}
                       <span class="repo-title main">主仓库 · {repo.label}</span>
                     {:else}
                       <span class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
                         >●</span
                       >
                       <span class="repo-title" title={repo.path}
-                        >{repo.label}</span
+                        >{workspace ? repo.subRelPath : repo.label}</span
                       >
                       <span class="sub-state"
                         >{repo.subStatus
@@ -1832,7 +2278,7 @@
                             >↓{repo.behind}</span
                           >{/if}
                       </button>
-                    {:else if repo.subStatus !== "Uninitialized"}
+                    {:else if isInitialized(repo)}
                       <button
                         class="repo-branch-btn"
                         onclick={() => (branchPickerRepo = repo.path)}
@@ -1842,7 +2288,7 @@
                       </button>
                     {/if}
                   </div>
-                  {#if repo.isMain}
+                  {#if isInitialized(repo)}
                     <div class="repo-manage">
                       <button
                         class="sub-btn sub-btn-stage"
@@ -1853,46 +2299,36 @@
                       <button
                         class="sub-btn sub-btn-update"
                         disabled={operating}
-                        title="更新主仓库:走 update 流程,可处理冲突"
-                        onclick={openUpdateMain}>↓ 更新</button
+                        title="更新此仓库的当前分支"
+                        onclick={() => openUpdateRepo(repo)}>↓ 更新</button
                       >
                       <button
                         class="sub-btn sub-btn-push"
                         disabled={operating || repo.ahead === 0}
-                        title="推送主仓库当前分支到远程"
+                        title="推送此仓库当前分支到远程"
                         onclick={() => openPushDialog(repo)}>↑ 推送</button
                       >
-                    </div>
-                  {:else if repo.subStatus !== "Uninitialized"}
-                    <div class="repo-manage">
-                      <button
-                        class="sub-btn sub-btn-stage"
-                        disabled={operating || repo.unstaged.length === 0}
-                        title="暂存该仓库全部改动"
-                        onclick={() => stageAll(repo.path)}>+ 全部暂存</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-update"
-                        disabled={operating}
-                        title="在当前分支上更新（留在原分支）"
-                        onclick={() => openUpdateSub(repo)}>↓ 更新</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-push"
-                        disabled={operating || repo.ahead === 0}
-                        title="推送子仓库当前分支到远程"
-                        onclick={() => openPushDialog(repo)}>↑ 推送</button
-                      >
-                      <button
-                        class="sub-btn sub-btn-sync"
-                        disabled={operating}
-                        title="同步子仓库 URL 配置（sync）"
-                        onclick={() => syncSubmodule(repo)}>⇄ 同步</button
-                      >
+                      {#if repo.parentPath}
+                        <button
+                          class="sub-btn sub-btn-sync"
+                          disabled={operating}
+                          title="同步子仓库 URL 配置（sync）"
+                          onclick={() => syncSubmodule(repo)}>⇄ 同步</button
+                        >
+                      {/if}
                     </div>
                   {/if}
                   {#if repo.subStatus === "Uninitialized"}
-                    <p class="muted">未初始化 — 点顶部「更新子仓库」</p>
+                    <div class="repo-manage">
+                      <button
+                        class="sub-btn sub-btn-update"
+                        disabled={operating}
+                        onclick={() => openUpdateRepo(repo)}
+                        >初始化子模块</button
+                      >
+                    </div>
+                  {:else if repo.subStatus === "Unavailable"}
+                    <p class="muted">子模块无法读取</p>
                   {:else if repo.unstaged.length === 0 && !clActive(repo.path)}
                     <p class="muted">无改动</p>
                   {:else}
@@ -1959,6 +2395,7 @@
                             <button
                               class="cl-commit-btn"
                               disabled={operating ||
+                                amendMode ||
                                 !commitMessage.trim() ||
                                 g.files.length === 0}
                               title="只提交此变更集的文件(忽略其它已暂存改动)"
@@ -2058,7 +2495,7 @@
                                 >↓{repo.behind}</span
                               >{/if}
                           </button>
-                        {:else if repo.subStatus !== "Uninitialized"}
+                        {:else if isInitialized(repo)}
                           <button
                             class="repo-branch-btn"
                             onclick={() => (branchPickerRepo = repo.path)}
@@ -2110,10 +2547,12 @@
                           >主仓库 · {repo.label}</span
                         >
                       {:else}
-                        <span
-                          class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
-                          >●</span
-                        >
+                        {#if repo.parentPath}
+                          <span
+                            class="sub-dot sub-{repo.subStatus?.toLowerCase()}"
+                            >●</span
+                          >
+                        {/if}
                         <span class="repo-title" title={repo.path}
                           >{repo.label}</span
                         >
@@ -2153,12 +2592,19 @@
               <input
                 type="checkbox"
                 checked={amendMode}
-                disabled={operating}
+                disabled={operating || (!amendMode && !activeRepo)}
                 onchange={(e) => toggleAmend(e.currentTarget.checked)}
               />
-              修改主仓库上次提交（amend）
+              修改{amendLabel}上次提交（amend）
             </label>
             {#if aiEnabled && !amendMode && totalStaged > 0}
+              {#if hasChangelistFiles}
+                <textarea
+                  bind:value={commitMessage}
+                  placeholder="变更集提交信息"
+                  rows={2}
+                  disabled={operating}></textarea>
+              {/if}
               <!-- ── AI 多框列表:每仓库独立 message + 生成按钮 ── -->
               <div class="ai-commit-list">
                 <button
@@ -2200,7 +2646,7 @@
                   >提交全部（{totalStaged} 个文件）</button
                 >
               </div>
-            {:else if totalStaged === 0 && !amendMode}
+            {:else if totalStaged === 0 && !amendMode && !hasChangelistFiles}
               <p class="muted">暂存文件以创建提交</p>
             {:else}
               <textarea
@@ -2210,10 +2656,12 @@
                 disabled={operating}></textarea>
               {#if amendMode}
                 <p class="commit-targets muted">
-                  amend 仅改主仓库上次提交；子仓库改动请取消勾选后单独提交
+                  仅修改{amendLabel}的上次提交
                 </p>
-              {:else}
+              {:else if totalStaged}
                 <p class="commit-targets">将提交：{commitSummary}</p>
+              {:else}
+                <p class="commit-targets muted">填写信息后可在变更集旁提交</p>
               {/if}
               <div class="commit-bar">
                 {#if !amendMode}
@@ -2230,15 +2678,19 @@
                 {/if}
                 <button
                   class="btn-commit"
-                  disabled={operating || !commitMessage.trim()}
+                  disabled={operating ||
+                    !commitMessage.trim() ||
+                    (amendMode ? !activeRepo : !totalStaged)}
                   onclick={amendMode ? doAmend : doCommit}
                   title={amendMode
-                    ? "用当前消息修改主仓库的上次提交（git commit --amend）"
+                    ? "用当前消息修改" +
+                      amendLabel +
+                      "的上次提交（git commit --amend）"
                     : commitThenPush
                       ? "提交并推送：提交到所有有暂存内容的仓库，成功后自动推送"
                       : "把暂存的改动提交到所有有暂存内容的仓库（统一提交）"}
                   >{amendMode
-                    ? "修改主仓库上次提交"
+                    ? "修改上次提交"
                     : commitThenPush
                       ? `提交并推送（${totalStaged} 个文件）`
                       : `提交（${totalStaged} 个文件）`}</button
@@ -2251,6 +2703,28 @@
           </div>
         </aside>
 
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="split-handle"
+          data-split="changes"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整文件列表宽度"
+          tabindex="0"
+          onpointerdown={startChangesResize}
+          ondblclick={resetChangesWidth}
+          onkeydown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              nudgeChangesWidth(-16);
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              nudgeChangesWidth(16);
+            }
+          }}
+        ></div>
+
         <!-- ── 右侧:diff 视图 ── -->
         <section class="diff-view">
           {#if diffLoading}
@@ -2259,6 +2733,8 @@
             <DiffView
               compact
               files={[selectedFile]}
+              repoPath={selectedRepoPath ?? path}
+              revision={null}
               interactive
               {selectedLines}
               onToggleLine={toggleLine}
@@ -2280,34 +2756,47 @@
                 blameRepoPath = selectedRepoPath ?? path;
                 showBlame = true;
               }}
+              onClose={clearFileSelection}
             />
           {:else if selectedFilePath}
-            <p class="muted placeholder">该文件无差异内容</p>
-          {:else}
-            <p class="muted placeholder">← 选择左侧文件查看 diff</p>
+            <div class="muted placeholder diff-empty-card">
+              <span>该文件无差异内容</span>
+              <button
+                class="diff-empty-close"
+                onclick={clearFileSelection}
+                title="关闭右侧预览"
+                aria-label="关闭右侧预览">✕</button
+              >
+            </div>
           {/if}
         </section>
       </div>
     {/if}
 
-    {#if !status && !error && !loading}
-      <p class="hint">打开一个 Git 仓库以查看 Changes</p>
+    {#if !project && !error && !loading}
+      <p class="hint">打开 Git 仓库或工作区以查看 Changes</p>
     {/if}
-  {:else if tab === "history"}
-    <HistoryView
-      {path}
-      submodules={status?.submodules ?? []}
-      onFileHistory={(filePath, repoPath) => {
-        fileHistoryPath = filePath;
-        fileHistoryRepoPath = repoPath;
-        showFileHistory = true;
-      }}
-      onUndoable={showUndoToast}
-    />
+  {:else if tab === "history" && project && repos.length}
+    {#key JSON.stringify([project.path, workspaceRoots])}
+      <HistoryView
+        bind:this={historyView}
+        path={project.path}
+        roots={workspaceRoots}
+        activePath={path}
+        onSelectRoot={selectRoot}
+        {submodules}
+        onFileHistory={(filePath, repoPath) => {
+          fileHistoryPath = filePath;
+          fileHistoryRepoPath = repoPath;
+          showFileHistory = true;
+        }}
+        onUndoable={showUndoToast}
+      />
+    {/key}
   {/if}
 
   <!-- ── 全部更新弹层(主仓库 update + 各子仓库 update --remote) ── -->
-  {#if showUpdate && status}
+  {#if showUpdate && project}
     <div class="update-overlay">
       <div class="update-modal">
         <!-- key 绑定目标仓:队列推进时(pushTargetPath 变)强制重新挂载,重跑 onMount。 -->
@@ -2356,13 +2845,14 @@
   {/if}
 
   <!-- ── Toast 通知(静默更新结果) ──
-       key:替换 toast 对象时强制重挂载,重起自动关闭计时(撤销按钮的 8s 窗口依赖它) -->
+       key:按 toast.id 强制重挂载;进度提示复用同 id 仅更新文案,避免重放进场动画 -->
   {#if toast}
-    {#key toast}
+    {#key toast.id}
       <Toast
         message={toast.message}
         kind={toast.kind}
         duration={toast.duration}
+        closable={toast.closable}
         action={toast.action}
         onClose={closeToast}
       />
@@ -2407,13 +2897,16 @@
         void openConflictResolutionFor(d.repoPath);
       }}
       onShowDiff={(d) => {
+        const rp = branchPickerRepo ?? path;
         branchPickerRepo = null;
-        branchDiff = d;
+        branchDiff = { ...d, repoPath: rp };
       }}
       onCompare={(d) => {
         branchPickerRepo = null;
+        closeCompareCommit();
         compareResult = d;
       }}
+      onNotice={(msg, kind) => showToast(msg, kind ?? "success")}
     />
   {/if}
 
@@ -2435,7 +2928,11 @@
           <p class="diff-empty">工作区与该分支无差异</p>
         {:else}
           <div class="branch-diff-body">
-            <DiffView files={branchDiff.files} />
+            <DiffView
+              files={branchDiff.files}
+              repoPath={branchDiff.repoPath}
+              revision={null}
+            />
           </div>
         {/if}
       </div>
@@ -2445,54 +2942,118 @@
   <!-- ── 分支↔当前提交对比弹层(Compare with Current) ── -->
   {#if compareResult}
     <div class="update-overlay">
-      <div class="branch-diff-modal">
+      <div class="branch-diff-modal cmp-modal">
         <div class="bd-header">
           <h2 class="bd-title">
             对比 <span class="bd-branch">{compareResult.branch}</span> ↔ 当前分支
           </h2>
-          <button
-            class="bd-close"
-            onclick={() => (compareResult = null)}
-            title="关闭">✕</button
-          >
+          <div class="cmp-actions">
+            <button
+              class="cmp-action-btn"
+              disabled={cmpActionBusy}
+              onclick={() => void compareIntegrate("merge")}
+              title="将「{compareResult.branch}」合并到当前分支"
+              >合并到当前</button
+            >
+            <button
+              class="cmp-action-btn"
+              disabled={cmpActionBusy}
+              onclick={() => void compareIntegrate("rebase")}
+              title="将当前分支变基到「{compareResult.branch}」"
+              >变基到此分支</button
+            >
+            <button
+              class="bd-close"
+              disabled={cmpActionBusy}
+              onclick={() => {
+                if (cmpActionBusy) return;
+                compareResult = null;
+                closeCompareCommit();
+              }}
+              title="关闭">✕</button
+            >
+          </div>
         </div>
-        <div class="branch-diff-body">
-          {#snippet commitList(entries: LogEntry[])}
-            <ul class="cmp-list">
-              {#each entries as c (c.full_sha)}
-                <li class="cmp-row">
-                  <span class="cmp-sha">{c.sha}</span>
-                  <span class="cmp-msg">{c.message}</span>
-                  <span class="cmp-rmeta">{c.author} · {c.date}</span>
-                </li>
-              {/each}
-            </ul>
-          {/snippet}
-          {#if compareResult.incoming.length === 0 && compareResult.outgoing.length === 0}
-            <p class="diff-empty">两分支提交一致,无独有提交</p>
-          {:else}
-            <section class="cmp-section">
-              <h3 class="cmp-head">
-                <span class="cmp-branch">{compareResult.branch}</span> 领先当前
-                <span class="cmp-count">{compareResult.incoming.length}</span>
-              </h3>
-              {#if compareResult.incoming.length === 0}
-                <p class="cmp-none">无</p>
+        <div class="branch-diff-body cmp-body">
+          <div class="cmp-commits">
+            {#snippet commitList(entries: LogEntry[])}
+              <ul class="cmp-list">
+                {#each entries as c (c.full_sha)}
+                  <li>
+                    <button
+                      class="cmp-row"
+                      class:cmp-row-active={cmpCommitSha === c.full_sha}
+                      title={c.message}
+                      onclick={() => void selectCompareCommit(c)}
+                    >
+                      <span class="cmp-sha">{c.sha}</span>
+                      <span class="cmp-msg">{c.message}</span>
+                      <span class="cmp-rmeta">{c.author} · {c.date}</span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/snippet}
+            {#if compareResult.incoming.length === 0 && compareResult.outgoing.length === 0}
+              <p class="diff-empty">两分支提交一致,无独有提交</p>
+            {:else}
+              <section class="cmp-section">
+                <h3 class="cmp-head">
+                  <span class="cmp-branch">{compareResult.branch}</span>
+                  领先当前
+                  <span class="cmp-count">{compareResult.incoming.length}</span>
+                </h3>
+                {#if compareResult.incoming.length === 0}
+                  <p class="cmp-none">无</p>
+                {:else}
+                  {@render commitList(compareResult.incoming)}
+                {/if}
+              </section>
+              <section class="cmp-section">
+                <h3 class="cmp-head">
+                  当前领先 <span class="cmp-branch">{compareResult.branch}</span
+                  >
+                  <span class="cmp-count">{compareResult.outgoing.length}</span>
+                </h3>
+                {#if compareResult.outgoing.length === 0}
+                  <p class="cmp-none">无</p>
+                {:else}
+                  {@render commitList(compareResult.outgoing)}
+                {/if}
+              </section>
+            {/if}
+          </div>
+          {#if cmpCommitSha}
+            <aside class="cmp-detail">
+              <div class="cmp-detail-head">
+                <span class="cmp-detail-sha">{cmpCommitSha.slice(0, 8)}</span>
+                <button
+                  class="cmp-detail-close"
+                  onclick={closeCompareCommit}
+                  title="关闭提交详情"
+                  aria-label="关闭提交详情">✕</button
+                >
+              </div>
+              {#if cmpCommitLoading}
+                <p class="cmp-detail-muted">加载提交详情中…</p>
+              {:else if cmpCommitError}
+                <pre class="cmp-detail-error">{cmpCommitError}</pre>
               {:else}
-                {@render commitList(compareResult.incoming)}
+                <pre class="cmp-detail-msg">{cmpCommitMsg}</pre>
+                {#if cmpCommitFiles.length === 0}
+                  <p class="cmp-detail-muted">该提交无文件改动</p>
+                {:else}
+                  <div class="cmp-detail-diff">
+                    <DiffView
+                      compact
+                      files={cmpCommitFiles}
+                      repoPath={compareResult.repoPath}
+                      revision={cmpCommitSha}
+                    />
+                  </div>
+                {/if}
               {/if}
-            </section>
-            <section class="cmp-section">
-              <h3 class="cmp-head">
-                当前领先 <span class="cmp-branch">{compareResult.branch}</span>
-                <span class="cmp-count">{compareResult.outgoing.length}</span>
-              </h3>
-              {#if compareResult.outgoing.length === 0}
-                <p class="cmp-none">无</p>
-              {:else}
-                {@render commitList(compareResult.outgoing)}
-              {/if}
-            </section>
+            </aside>
           {/if}
         </div>
       </div>
@@ -2512,18 +3073,22 @@
   {/if}
 
   <!-- ── Stash 储藏管理 ── -->
-  {#if showStash && status}
+  {#if showStash && project}
     <StashView
-      repos={stashableRepos}
-      initialPath={selectedRepoPath ?? path}
+      repos={initializedRepos}
+      initialPath={workspace ? path : (selectedRepoPath ?? path)}
       onClose={() => (showStash = false)}
       onChanged={refresh}
       onUndoable={showUndoToast}
+      onConflict={(repoPath) => {
+        showStash = false;
+        void openConflictResolutionFor(repoPath);
+      }}
     />
   {/if}
 
   <!-- ── Tag 管理 ── -->
-  {#if showTags && status}
+  {#if showTags && activeRepo}
     <TagView {path} onClose={() => (showTags = false)} onChanged={refresh} />
   {/if}
 
@@ -2589,7 +3154,25 @@
   main {
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  /* 顶栏 + 标签栏容器：默认不参与布局，仅透明赛博主题融合为指挥桥。 */
+  .command-deck {
+    display: contents;
+  }
+
+  /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
+  main::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    border: 0.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    pointer-events: none;
+    z-index: 100000;
   }
 
   /* ═══ Global focus ring ═══ */
@@ -2688,8 +3271,26 @@
     display: flex;
     gap: 6px;
     flex: 1;
+    min-width: 0;
+  }
+  .root-picker {
+    display: flex;
+    align-items: center;
+    margin-left: auto;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+  .root-picker select {
+    max-width: min(42vw, 380px);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    padding: 4px 6px;
   }
   .current-path {
+    min-width: 0;
     flex: 1;
     max-width: 360px;
     background: var(--bg-surface) !important;
@@ -2711,7 +3312,7 @@
   }
   .current-path:hover:not(:disabled) {
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 8px rgba(88, 166, 255, 0.15);
+    box-shadow: 0 0 8px rgba(var(--cyan-rgb), 0.15);
     background: var(--bg-elevated) !important;
   }
   .current-path-empty {
@@ -2731,7 +3332,7 @@
   }
   .current-path-empty:hover:not(:disabled) {
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 8px rgba(88, 166, 255, 0.15);
+    box-shadow: 0 0 8px rgba(var(--cyan-rgb), 0.15);
   }
   .path-bar button {
     background: var(--bg-elevated);
@@ -2762,7 +3363,7 @@
   .btn-refresh:hover:not(:disabled) {
     border-color: var(--accent-neon) !important;
     color: var(--accent-neon) !important;
-    box-shadow: 0 0 8px rgba(86, 211, 100, 0.12);
+    box-shadow: 0 0 8px rgba(var(--neon-rgb), 0.12);
   }
 
   /* ═══ TAB BAR ═══ */
@@ -2794,7 +3395,7 @@
   .tab-active {
     color: var(--accent-neon);
     border-bottom-color: var(--accent-neon);
-    text-shadow: 0 0 6px rgba(86, 211, 100, 0.25);
+    text-shadow: 0 0 6px rgba(var(--neon-rgb), 0.25);
   }
 
   /* ═══ PROJECT PICKER ═══ */
@@ -2812,15 +3413,7 @@
     z-index: 1000;
     animation: overlay-in 0.2s ease;
   }
-  .picker-modal {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-lg);
-    padding: 24px;
-    max-width: 90%;
-    max-height: 90%;
-    overflow-y: auto;
-    box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
+  .picker-overlay > :global(.picker-modal) {
     animation: modal-in 0.25s ease;
   }
 
@@ -2892,9 +3485,13 @@
     border-radius: var(--radius-sm);
     transition: all 0.15s;
   }
-  .bd-close:hover {
+  .bd-close:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+  .bd-close:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
   .branch-diff-body {
     flex: 1;
@@ -2930,12 +3527,12 @@
     color: var(--accent-gold);
   }
   .cmp-count {
-    background: rgba(188, 140, 255, 0.15);
+    background: rgba(var(--purple-rgb), 0.15);
     color: var(--accent-purple);
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
-    border: 1px solid rgba(188, 140, 255, 0.2);
+    border: 1px solid rgba(var(--purple-rgb), 0.2);
   }
   .cmp-none {
     color: var(--text-muted);
@@ -2952,11 +3549,118 @@
     display: flex;
     align-items: baseline;
     gap: 10px;
+    width: 100%;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-dim);
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
     padding: 4px 2px;
     font-family:
       ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
     font-size: 12px;
-    border-bottom: 1px solid var(--border-dim);
+  }
+  .cmp-row:hover {
+    background: var(--bg-hover);
+  }
+  .cmp-row-active {
+    background: rgba(var(--cyan-rgb), 0.12);
+  }
+  .cmp-modal {
+    width: 1040px;
+  }
+  .cmp-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .cmp-action-btn {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+  .cmp-action-btn:hover:not(:disabled) {
+    border-color: var(--accent-cyan);
+    color: var(--accent-cyan);
+  }
+  .cmp-action-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .cmp-body {
+    display: flex;
+    gap: 12px;
+    min-height: 0;
+  }
+  .cmp-commits {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+  }
+  .cmp-detail {
+    width: 48%;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-left: 1px solid var(--border-default);
+    padding-left: 12px;
+    overflow-y: auto;
+  }
+  .cmp-detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+  .cmp-detail-sha {
+    font-family:
+      ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+    color: var(--accent-gold);
+    font-size: 12px;
+  }
+  .cmp-detail-close {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+  }
+  .cmp-detail-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .cmp-detail-msg {
+    margin: 0 0 8px;
+    color: var(--text-primary);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+  }
+  .cmp-detail-muted {
+    color: var(--text-muted);
+    font-size: 12px;
+    margin: 0;
+  }
+  .cmp-detail-error {
+    margin: 0;
+    color: var(--color-error);
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+  .cmp-detail-diff {
+    min-width: 0;
   }
   .cmp-sha {
     color: var(--accent-gold);
@@ -2978,18 +3682,18 @@
   /* ═══ BADGES ═══ */
   .badge {
     font-size: 11px;
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 1px 8px;
   }
   .ahead {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     color: var(--accent-neon);
-    border: 1px solid rgba(86, 211, 100, 0.2);
+    border: 1px solid rgba(var(--neon-rgb), 0.2);
   }
   .behind {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
     color: var(--accent-cyan);
-    border: 1px solid rgba(88, 166, 255, 0.2);
+    border: 1px solid rgba(var(--cyan-rgb), 0.2);
   }
 
   /* ═══ REMOTE ACTIONS ═══ */
@@ -3090,13 +3794,13 @@
   .btn-settings:hover {
     color: var(--accent-neon);
     background: var(--bg-hover);
-    text-shadow: 0 0 6px rgba(86, 211, 100, 0.25);
+    text-shadow: 0 0 6px rgba(var(--neon-rgb), 0.25);
   }
 
   /* ═══ ERROR & OP MESSAGE ═══ */
   .error {
-    background: rgba(247, 120, 139, 0.1);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.1);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 14px;
     color: var(--color-error);
     white-space: pre-wrap;
@@ -3120,9 +3824,22 @@
     flex-direction: column;
     background: var(--bg-base);
   }
+  .file-list.workspace {
+    width: clamp(280px, 28vw, 360px);
+  }
+  .workspace .repo-grouphead {
+    flex-wrap: wrap;
+  }
+  .workspace .repo-title {
+    flex: 1 0 auto;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .repo-scroll {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 0 0 10px;
     contain: layout paint;
   }
@@ -3173,8 +3890,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    background: #3a2522;
-    border: 1px solid rgba(247, 120, 139, 0.35);
+    background: var(--danger-bg-soft);
+    border: 1px solid rgba(var(--error-rgb), 0.35);
     border-radius: 6px;
     padding: 8px 14px;
     margin: 0 0 10px;
@@ -3202,14 +3919,14 @@
     color: #fff;
   }
   .cb-resolve:hover {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
   .cb-abort {
-    background: rgba(247, 120, 139, 0.2);
+    background: rgba(var(--error-rgb), 0.2);
     color: var(--color-error);
   }
   .cb-abort:hover {
-    background: rgba(247, 120, 139, 0.3);
+    background: rgba(var(--error-rgb), 0.3);
   }
   .muted {
     color: var(--text-muted);
@@ -3253,7 +3970,7 @@
     margin-left: auto;
     background: transparent;
     border: 1px solid var(--border-default);
-    border-radius: 10px;
+    border-radius: 16px;
     font-size: 10px;
     padding: 1px 8px;
     font-weight: 600;
@@ -3269,7 +3986,7 @@
   }
   .zone-unstaged .zone-badge {
     color: var(--accent-gold);
-    border-color: rgba(227, 179, 65, 0.25);
+    border-color: rgba(var(--gold-rgb), 0.25);
   }
 
   .zone-staged {
@@ -3281,7 +3998,7 @@
   }
   .zone-staged .zone-badge {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
 
   .zone-conflict {
@@ -3293,7 +4010,7 @@
   }
   .zone-conflict .zone-badge {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
 
   /* ═══ REPO GROUPS ═══ */
@@ -3303,6 +4020,10 @@
     border: 1px solid var(--border-dim);
     border-radius: var(--radius-md);
     overflow: hidden;
+  }
+  .repo-group.module {
+    margin-left: calc(8px + min(var(--depth), 4) * 14px);
+    border-left: 2px solid var(--border-default);
   }
   .repo-grouphead {
     display: flex;
@@ -3360,6 +4081,10 @@
   .repo-branch-btn:hover {
     background: var(--bg-hover);
     border-color: var(--accent-cyan);
+  }
+  .tab-branch-btn {
+    align-self: center;
+    margin-left: 8px;
   }
   .repo-branch-btn::before {
     content: "";
@@ -3443,7 +4168,7 @@
   }
   .cl-edit-ok {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
   }
   .cl-group {
     border-top: 1px solid var(--border-dim);
@@ -3462,7 +4187,7 @@
   .cl-active-tag {
     font-size: 9px;
     color: var(--accent-cyan);
-    border: 1px solid rgba(88, 166, 255, 0.3);
+    border: 1px solid rgba(var(--cyan-rgb), 0.3);
     border-radius: 3px;
     padding: 0 4px;
   }
@@ -3475,8 +4200,8 @@
   }
   .cl-commit-btn {
     margin-left: auto;
-    background: rgba(86, 211, 100, 0.1);
-    border: 1px solid rgba(86, 211, 100, 0.3);
+    background: rgba(var(--neon-rgb), 0.1);
+    border: 1px solid rgba(var(--neon-rgb), 0.3);
     border-radius: 4px;
     color: var(--accent-neon);
     cursor: pointer;
@@ -3522,7 +4247,8 @@
   .sub-dirty {
     color: var(--accent-gold);
   }
-  .sub-detached {
+  .sub-detached,
+  .sub-unavailable {
     color: var(--color-error);
   }
   .sub-uninitialized {
@@ -3556,44 +4282,44 @@
   }
   /* Action-specific accents */
   .sub-btn-update {
-    border-color: rgba(86, 211, 100, 0.3);
+    border-color: rgba(var(--neon-rgb), 0.3);
     color: var(--accent-neon);
   }
   .sub-btn-update:hover {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
   }
   .sub-btn-push {
-    border-color: rgba(88, 166, 255, 0.3);
+    border-color: rgba(var(--cyan-rgb), 0.3);
     color: var(--accent-cyan);
   }
   .sub-btn-push:hover {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
     border-color: var(--accent-cyan);
   }
   .sub-btn-sync {
-    border-color: rgba(188, 140, 255, 0.3);
+    border-color: rgba(var(--purple-rgb), 0.3);
     color: var(--accent-purple);
   }
   .sub-btn-sync:hover {
-    background: rgba(188, 140, 255, 0.12);
+    background: rgba(var(--purple-rgb), 0.12);
     border-color: var(--accent-purple);
   }
   .sub-btn-stage {
-    background: rgba(227, 179, 65, 0.14);
-    border-color: rgba(227, 179, 65, 0.45);
+    background: rgba(var(--gold-rgb), 0.14);
+    border-color: rgba(var(--gold-rgb), 0.45);
     color: var(--accent-gold);
   }
   .sub-btn-stage:hover {
-    background: rgba(227, 179, 65, 0.22);
+    background: rgba(var(--gold-rgb), 0.22);
     border-color: var(--accent-gold);
   }
   .sub-btn-unstage {
-    border-color: rgba(239, 68, 68, 0.3);
+    border-color: rgba(var(--danger-rgb), 0.3);
     color: var(--color-error);
   }
   .sub-btn-unstage:hover {
-    background: rgba(239, 68, 68, 0.12);
+    background: rgba(var(--danger-rgb), 0.12);
     border-color: var(--color-error);
   }
 
@@ -3646,7 +4372,7 @@
   .commit-area textarea:focus {
     outline: none;
     border-color: var(--accent-neon);
-    box-shadow: 0 0 0 2px rgba(86, 211, 100, 0.1);
+    box-shadow: 0 0 0 2px rgba(var(--neon-rgb), 0.1);
   }
   .commit-area textarea:disabled {
     opacity: 0.4;
@@ -3667,7 +4393,7 @@
     cursor: pointer;
   }
   .btn-commit {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
     border: 1px solid var(--accent-neon);
     border-radius: var(--radius-md);
     color: var(--accent-neon);
@@ -3690,19 +4416,41 @@
     color: var(--accent-neon);
     font-size: 12px;
     margin: 6px 0 0;
-    text-shadow: 0 0 4px rgba(86, 211, 100, 0.2);
+    text-shadow: 0 0 4px rgba(var(--neon-rgb), 0.2);
   }
 
   /* ═══ DIFF VIEW (RIGHT PANEL) ═══ */
   .diff-view {
     flex: 1;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 12px 16px;
     contain: layout paint;
   }
   .placeholder {
     margin-top: 40px;
     text-align: center;
+  }
+  .diff-empty-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .diff-empty-close {
+    padding: 2px 7px;
+    font-size: 12px;
+    line-height: 1;
+    background: transparent;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .diff-empty-close:hover {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: var(--danger-bg-soft);
   }
 
   .hint {

@@ -31,6 +31,7 @@ mod tags;
 mod topology;
 mod undo;
 mod update;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -43,9 +44,12 @@ pub use conflict::{conflicted_files, three_versions, ConflictFile, ConflictKind,
 pub use diff::DiffOptions;
 pub use diff3::{MergeRegion, RegionKind};
 pub use error::{Error, AUTH_CANCELLED_MARKER};
-pub use git::{set_process_env, CancelToken, Progress};
+pub use git::{set_process_env, set_terminal_mode, CancelToken, Progress};
 pub use hunk::{DiffLine, FileDiff, Hunk, LineKind};
-pub use log::{BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog, MergedLogEntry};
+pub use log::{
+    log_roots, log_roots_topology, BranchComparison, GraphRow, LogEntry, LogOptions, MergedLog,
+    MergedLogEntry,
+};
 pub use precommit::{PrecommitReport, PrecommitWarning, WarningKind};
 pub use push::{PushOutcome, PushPreview};
 pub use rebase::{RebaseAction, RebaseItem};
@@ -59,12 +63,16 @@ pub use stash::{PopResult, StashEntry, StashRef};
 pub use status::{FileState, FileStatus, RepoStatus};
 pub use submodule::{Submodule, SubmoduleStatus};
 pub use tags::TagInfo;
-pub use topology::{GraphCommit, GraphEdge, GraphLog, MergedGraphCommit, MergedGraphLog, RootMeta};
+pub use topology::{
+    CommitRef, CommitRefKind, GraphCommit, GraphEdge, GraphLog, MergedGraphCommit, MergedGraphLog,
+    RootMeta,
+};
 pub use undo::UndoAction;
 pub use update::{
     ConflictState, IntegrationKind, IntegrationStrategy, PendingConflicts, SubmoduleUpdate,
     UpdateOptions, UpdateOutcome,
 };
+pub use workspace::{discover_project, load_workspace, Project, WorkspaceRepo, WorkspaceSnapshot};
 
 /// 一个 git 工作区的句柄;所有操作相对它执行。
 #[derive(Debug, Clone)]
@@ -73,13 +81,33 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// 绑定到一个已存在的 git 工作区。
+    /// 绑定到工作树根。子目录由 discover_project 解析,避免失效的子模块回退到父仓。
     pub fn open(workdir: impl Into<PathBuf>) -> Result<Self, Error> {
         let repo = Repo {
             workdir: workdir.into(),
         };
-        repo.git(&["rev-parse", "--git-dir"])?; // 验证确实是 git 仓库
+        if !repo.workdir.join(".git").try_exists()?
+            || !repo
+                .git(&["rev-parse", "--show-prefix"])?
+                .trim_end_matches(['\r', '\n'])
+                .is_empty()
+        {
+            return Err(Error::Precondition(format!(
+                "仓库根目录已失效，请刷新项目：{}",
+                repo.workdir.display()
+            )));
+        }
         Ok(repo)
+    }
+
+    /// 关联工作树独立保存 HEAD 等状态,与主工作树共享 refs 和 packed-refs。
+    pub fn git_directories(&self) -> Result<(PathBuf, PathBuf), Error> {
+        let output = self.git(&["rev-parse", "--git-dir", "--git-common-dir"])?;
+        let mut lines = output.lines();
+        let (Some(dir), Some(common)) = (lines.next(), lines.next()) else {
+            return Err(Error::Parse("无法定位工作树的 Git 目录".into()));
+        };
+        Ok((self.workdir.join(dir), self.workdir.join(common)))
     }
 
     /// 工作区根目录。
@@ -151,7 +179,23 @@ impl Repo {
 
     /// 整文件对齐三路 diff(供 WebStorm 式三栏合并编辑器渲染)。
     pub fn merge_file_regions(&self, path: &Path) -> Result<Vec<MergeRegion>, Error> {
-        let v = conflict::three_versions(self, path)?;
+        let stages = conflict::file_stages(self, &path.to_string_lossy(), "-u")?;
+        for stage in stages.iter().flatten() {
+            match stage.mode.as_str() {
+                "160000" => {
+                    return Err(Error::Precondition(
+                        "子模块指针冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
+                    ));
+                }
+                "120000" => {
+                    return Err(Error::Precondition(
+                        "符号链接冲突无法按文本合并，请使用「接受您的/他们的」整项取舍".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let v = conflict::versions_from_stages(self, &stages)?;
         Ok(diff3::merge_regions(
             v.ours.as_deref().unwrap_or(""),
             v.base.as_deref().unwrap_or(""),
@@ -205,7 +249,7 @@ impl Repo {
 
     /// 执行一次危险操作的撤销(凭据来自对应操作的返回值)。
     pub fn undo(&self, action: &UndoAction) -> Result<(), Error> {
-        undo::undo(self, action)
+        self.with_write_lock(|| undo::undo(self, action))
     }
 
     /// 列出所有远程仓库。
@@ -263,6 +307,11 @@ impl Repo {
         tags::delete_tag(self, name)
     }
 
+    /// 仅删除仍指向指定对象的标签。
+    pub fn delete_tag_checked(&self, name: &str, oid: &str) -> Result<(), Error> {
+        tags::delete_tag_checked(self, name, oid)
+    }
+
     /// 把一个 tag 推送到默认远程。
     pub fn push_tag(&self, name: &str) -> Result<(), Error> {
         tags::push_tag(self, name)
@@ -276,6 +325,16 @@ impl Repo {
     /// 把另一个分支合并到当前分支(对标 WebStorm "Merge into current")。
     pub fn merge_branch(&self, branch: &str, opts: &UpdateOptions) -> Result<UpdateOutcome, Error> {
         update::merge_branch(self, branch, opts)
+    }
+
+    /// 同 [`Repo::merge_branch`],但可指定 `no_ff=true` 在可快进时仍生成合并提交。
+    pub fn merge_branch_with_mode(
+        &self,
+        branch: &str,
+        opts: &UpdateOptions,
+        no_ff: bool,
+    ) -> Result<UpdateOutcome, Error> {
+        update::merge_branch_with_mode(self, branch, opts, no_ff)
     }
 
     /// 把当前分支变基到另一个分支上(对标 WebStorm "Rebase current onto")。
@@ -314,7 +373,7 @@ impl Repo {
     /// 回滚指定文件的改动(stash 兜底,可在 Stash 视图 pop 找回)。
     /// 有实际改动时返回撤销凭据(一键找回兜底 stash)。
     pub fn discard(&self, paths: &[&Path]) -> Result<Option<UndoAction>, Error> {
-        stage::discard_files(self, paths)
+        self.with_write_lock(|| stage::discard_files(self, paths))
     }
 
     /// 暂存所有改动和未跟踪文件。
@@ -505,6 +564,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -518,8 +578,25 @@ impl Repo {
         if let Some(fd) = hunk::parse(&text).into_iter().next() {
             return Ok(Some(fd));
         }
-        // git diff 不含未跟踪文件,补成"全新增"。
-        Ok(hunk::untracked_file(self, p))
+        self.untracked_diff(p)
+    }
+
+    // 刷新时文件可能已变干净。只把仍属未跟踪的文件补成全新增。
+    fn untracked_diff(&self, p: &str) -> Result<Option<FileDiff>, Error> {
+        let others = self.git(&[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            p,
+        ])?;
+        if others.split_terminator('\0').any(|path| path == p) {
+            Ok(hunk::untracked_file(self, p))
+        } else {
+            Ok(None)
+        }
     }
 
     /// 单个文件的已暂存 diff(懒加载用)。文件无已暂存改动时返回 None。
@@ -528,6 +605,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -620,6 +698,7 @@ impl Repo {
             .to_str()
             .ok_or_else(|| Error::Parse("文件路径含非 UTF-8 字符".into()))?;
         let text = self.git(&[
+            "--literal-pathspecs",
             "-c",
             "diff.noprefix=false",
             "-c",
@@ -634,14 +713,7 @@ impl Repo {
         if let Some(fd) = hunk::parse(&text).into_iter().next() {
             return Ok(Some(fd));
         }
-        let tracked = self
-            .git_checked(&["ls-files", "--error-unmatch", "--", p])?
-            .success;
-        if tracked {
-            Ok(None)
-        } else {
-            Ok(hunk::untracked_file(self, p))
-        }
+        self.untracked_diff(p)
     }
 
     /// 逐行 blame 一个文件(每行的作者/提交)。
@@ -661,22 +733,37 @@ impl Repo {
 
     /// 创建新的 stash；可选 paths 仅储藏部分文件。
     pub fn stash_push(&self, message: Option<&str>, paths: Option<&[String]>) -> Result<(), Error> {
-        stash::stash_push(self, message, paths)
+        self.with_write_lock(|| stash::stash_push(self, message, paths))
     }
 
     /// 应用指定 stash。
     pub fn stash_apply(&self, reff: &str) -> Result<(), Error> {
-        stash::stash_apply(self, reff)
+        self.stash_apply_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_apply_checked(&self, reff: &str, oid: Option<&str>) -> Result<(), Error> {
+        self.with_write_lock(|| stash::stash_apply(self, reff, oid))
     }
 
     /// 弹出指定 stash。
     pub fn stash_pop(&self, reff: &str) -> Result<PopResult, Error> {
-        stash::stash_pop(self, reff)
+        self.stash_pop_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_pop_checked(&self, reff: &str, oid: Option<&str>) -> Result<PopResult, Error> {
+        self.with_write_lock(|| stash::stash_pop(self, reff, oid))
     }
 
     /// 丢弃指定 stash,返回撤销凭据(塞回列表用)。
     pub fn stash_drop(&self, reff: &str) -> Result<UndoAction, Error> {
-        stash::stash_drop(self, reff)
+        self.stash_drop_checked(reff, None)
+    }
+
+    /// 提供列表中的对象 ID 时，拒绝操作已经移动的储藏。
+    pub fn stash_drop_checked(&self, reff: &str, oid: Option<&str>) -> Result<UndoAction, Error> {
+        self.with_write_lock(|| stash::stash_drop(self, reff, oid))
     }
 
     /// 列出所有子仓库。
@@ -689,6 +776,15 @@ impl Repo {
         submodule::update_submodule(self, path)
     }
 
+    /// 同 [`Repo::submodule_update`],但支持经 `cancel` 中止进行中的更新。
+    pub fn submodule_update_cancellable(
+        &self,
+        path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        submodule::update_submodule_cancellable(self, path, cancel)
+    }
+
     /// 把子仓更新到它当前分支的 upstream 并留在该分支(对标 WebStorm,不 detach)。
     pub fn update_submodule_on_branch(
         &self,
@@ -696,6 +792,30 @@ impl Repo {
         opts: &UpdateOptions,
     ) -> Result<SubmoduleUpdate, Error> {
         update::update_submodule_on_branch(self, sub_path, opts)
+    }
+
+    /// 同 [`Repo::update_submodule_on_branch`],但支持经 `cancel` 中止进行中的更新。
+    pub fn update_submodule_on_branch_cancellable(
+        &self,
+        sub_path: &Path,
+        opts: &UpdateOptions,
+        cancel: &CancelToken,
+    ) -> Result<SubmoduleUpdate, Error> {
+        update::update_submodule_on_branch_cancellable(self, sub_path, opts, cancel)
+    }
+
+    /// 在当前分支更新独立仓库。无上游或游离 HEAD 时跳过。
+    pub fn update_workspace_root(&self, opts: &UpdateOptions) -> Result<SubmoduleUpdate, Error> {
+        update::update_workspace_root(self, opts)
+    }
+
+    /// 同 [`Repo::update_workspace_root`],但支持经 `cancel` 中止进行中的更新。
+    pub fn update_workspace_root_cancellable(
+        &self,
+        opts: &UpdateOptions,
+        cancel: &CancelToken,
+    ) -> Result<SubmoduleUpdate, Error> {
+        update::update_workspace_root_cancellable(self, opts, cancel)
     }
 
     /// 同步子仓库的 URL 配置(git submodule sync)。
@@ -711,6 +831,11 @@ impl Repo {
     /// 创建新分支。`start` 为 None 时从当前 HEAD,Some 时从指定起点(分支/提交)。
     pub fn create_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
         branch::create_branch(self, name, start)
+    }
+
+    /// 从指定起点新建并切换分支，切换失败时保留原状态。
+    pub fn create_and_switch_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
+        branch::create_and_switch_branch(self, name, start)
     }
 
     /// 切换到指定分支。
@@ -761,6 +886,19 @@ impl Repo {
     /// 脏工作区智能检出远程分支(smart checkout):自动 stash → checkout -b --track → 贴回。
     pub fn checkout_remote_autostash(&self, remote_branch: &str) -> Result<SwitchOutcome, Error> {
         branch::checkout_remote_autostash(self, remote_branch)
+    }
+
+    /// 跑 git 并保留原始 stdout 字节,非零不抛错。
+    pub(crate) fn git_checked_bytes(&self, args: &[&str]) -> Result<git::RawOutput, Error> {
+        git::run_checked_bytes(&self.workdir, args)
+    }
+
+    /// 持有进程内仓库级写锁执行闭包,避免跨文件并发冲突操作互相踩 index.lock。
+    pub(crate) fn with_write_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        git::with_repo_write_lock(&self.workdir, f)
     }
 
     // 跑一个必须成功的 git 子命令,非零退出 → Err。

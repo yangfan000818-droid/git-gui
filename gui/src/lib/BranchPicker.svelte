@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { ask, message } from "@tauri-apps/plugin-dialog";
+  import { tick } from "svelte";
 
   interface BranchInfo {
     name: string;
@@ -73,10 +74,15 @@
     }) => void;
     onShowDiff?: (details: { branch: string; files: FileDiff[] }) => void;
     onCompare?: (details: {
+      repoPath: string;
       branch: string;
+      branchRef: string;
+      isRemote: boolean;
       incoming: LogEntry[];
       outgoing: LogEntry[];
     }) => void;
+    // 合并/变基等操作结果提示(由 +page 弹 Toast)。
+    onNotice?: (message: string, kind?: "success" | "info") => void;
     // 危险操作完成后上抛撤销凭据(由 +page 出带「撤销」按钮的 toast)。
     onUndoable?: (repoPath: string, message: string, action: unknown) => void;
   }
@@ -88,8 +94,13 @@
     onConflict,
     onShowDiff,
     onCompare,
+    onNotice,
     onUndoable,
   }: Props = $props();
+
+  let panelEl = $state<HTMLElement | null>(null);
+  // 用户全局设置:合并/变基是否忽略空白改动(读取失败回退 true)。
+  let ignoreWhitespace = $state(true);
 
   let branches = $state<BranchInfo[]>([]);
   let remoteBranches = $state<BranchInfo[]>([]);
@@ -97,6 +108,7 @@
   let error = $state("");
   let switching = $state(false);
   let fetching = $state(false);
+  let busy = $derived(switching || fetching);
 
   // 新建分支("" = 从当前 HEAD;否则从所选分支 = New Branch from Selected)
   let newBranchName = $state("");
@@ -106,7 +118,7 @@
   let renamingBranch = $state<string | null>(null);
   let renameValue = $state("");
 
-  // ⋯ 更多操作菜单:当前展开的分支名(null = 全部收起)
+  // 菜单和比较操作均使用完整引用，区分同名本地分支、远程分支和标签。
   let openMenu = $state<string | null>(null);
 
   // 分支搜索(纯前端过滤,本地/远程分别 filter;空搜索显示全部)。
@@ -146,56 +158,73 @@
   // 切换成功后记录到最近(新的在前,去重,最多 5)。
   function recordSwitch(name: string) {
     const m = loadMap(RECENT_KEY);
-    const cur = m[repoPath] ?? [];
-    m[repoPath] = [name, ...cur.filter((n) => n !== name)].slice(0, 5);
+    const ref = "refs/heads/" + name;
+    m[repoPath] = [ref, ...recentBranches.filter((n) => n !== ref)].slice(0, 5);
     saveMap(RECENT_KEY, m);
     recentBranches = m[repoPath];
   }
-  function toggleFavorite(name: string) {
+  function toggleFavorite(branch: BranchInfo) {
+    const name = branchRef(branch);
     const m = loadMap(FAVORITE_KEY);
-    const cur = m[repoPath] ?? [];
+    const cur = favoriteBranches;
     m[repoPath] = cur.includes(name)
       ? cur.filter((n) => n !== name)
       : [...cur, name];
     saveMap(FAVORITE_KEY, m);
     favoriteBranches = m[repoPath];
   }
-  // 最近/收藏区:仅显示仍存在的分支,并随搜索过滤。
-  let recentItems = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    const all = [...branches, ...remoteBranches];
-    return recentBranches.filter(
-      (n) =>
-        all.some((b) => b.name === n) &&
-        (q === "" || n.toLowerCase().includes(q)),
-    );
-  });
-  let favoriteItems = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    const all = [...branches, ...remoteBranches];
-    return favoriteBranches.filter(
-      (n) =>
-        all.some((b) => b.name === n) &&
-        (q === "" || n.toLowerCase().includes(q)),
-    );
-  });
-  // 最近/收藏区点击:本地分支 switchTo,远程分支 checkoutRemote。
-  function quickSwitch(name: string) {
-    const isRemote =
-      remoteBranches.some((b) => b.name === name) &&
-      !branches.some((b) => b.name === name);
-    if (isRemote) void checkoutRemote(name);
-    else void switchTo(name);
+  // 旧版只保存显示名，同名时沿用原来的本地优先规则。新收藏用完整引用。
+  function savedRef(name: string) {
+    if (name.startsWith("refs/heads/") || name.startsWith("refs/remotes/"))
+      return name;
+    return branches.some((b) => b.name === name)
+      ? "refs/heads/" + name
+      : "refs/remotes/" + name;
   }
 
-  function toggleMenu(name: string) {
-    openMenu = openMenu === name ? null : name;
+  function quickItems(refs: string[]) {
+    const q = search.trim().toLowerCase();
+    const all = [...branches, ...remoteBranches];
+    return refs.flatMap((ref) => {
+      const branch = all.find((b) => branchRef(b) === ref);
+      return branch && branch.name.toLowerCase().includes(q) ? [branch] : [];
+    });
+  }
+  let recentItems = $derived(quickItems(recentBranches));
+  let favoriteItems = $derived(quickItems(favoriteBranches));
+
+  function quickSwitch(branch: BranchInfo) {
+    if (branch.is_remote) void checkoutRemote(branch.name);
+    else void switchTo(branch.name);
+  }
+
+  function branchRef(branch: BranchInfo) {
+    return (branch.is_remote ? "refs/remotes/" : "refs/heads/") + branch.name;
+  }
+
+  function toggleMenu(branch: BranchInfo) {
+    const ref = branchRef(branch);
+    openMenu = openMenu === ref ? null : ref;
+    if (openMenu !== null) {
+      // 展开后把菜单滚进可视区域,避免面板底部菜单被裁切。
+      void tick().then(() => {
+        panelEl
+          ?.querySelector<HTMLElement>(".bp-menu")
+          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
   }
 
   async function load() {
     loading = true;
     error = "";
     try {
+      try {
+        const s = await invoke<{ ignore_whitespace: boolean }>("get_settings");
+        ignoreWhitespace = s.ignore_whitespace;
+      } catch {
+        ignoreWhitespace = true;
+      }
       branches = await invoke<BranchInfo[]>("repo_branches", {
         path: repoPath,
       });
@@ -203,12 +232,14 @@
         path: repoPath,
       });
       // 载入最近/收藏;main/master 自动收藏(对标 WebStorm)。
-      recentBranches = loadMap(RECENT_KEY)[repoPath] ?? [];
+      recentBranches = [
+        ...new Set((loadMap(RECENT_KEY)[repoPath] ?? []).map(savedRef)),
+      ];
       const favRaw = loadMap(FAVORITE_KEY)[repoPath] ?? [];
       const auto = branches
         .filter((b) => b.name === "main" || b.name === "master")
-        .map((b) => b.name);
-      const fav = [...new Set([...auto, ...favRaw])];
+        .map(branchRef);
+      const fav = [...new Set([...auto, ...favRaw.map(savedRef)])];
       if (fav.length !== favRaw.length) {
         const m = loadMap(FAVORITE_KEY);
         m[repoPath] = fav;
@@ -223,6 +254,8 @@
   }
 
   async function doFetch() {
+    if (busy || loading) return;
+    openMenu = null;
     fetching = true;
     error = "";
     try {
@@ -243,7 +276,7 @@
         path: repoPath,
         remoteBranch,
       });
-      recordSwitch(remoteBranch);
+      recordSwitch(remoteBranch.slice(remoteBranch.indexOf("/") + 1));
       onSwitched();
       onClose();
     } catch (e) {
@@ -290,7 +323,11 @@
   }
 
   function mergeOptions(strategy: "Merge" | "Rebase"): UpdateOptions {
-    return { strategy, ignore_whitespace: true, recurse_submodules: false };
+    return {
+      strategy,
+      ignore_whitespace: ignoreWhitespace,
+      recurse_submodules: false,
+    };
   }
 
   function outcomeVariant(o: UpdateOutcome): string {
@@ -302,16 +339,67 @@
     return (o as unknown as Record<string, T>)[key];
   }
 
-  async function mergeInto(branch: string) {
+  // 把 merge/rebase 的终态映射为清晰中文提示(operation 区分合并/变基方向)。
+  function noticeForOutcome(
+    o: UpdateOutcome,
+    name: string,
+    operation: "merge" | "rebase",
+  ): { message: string; kind: "success" | "info" } {
+    const variant = outcomeVariant(o);
+    if (variant === "AlreadyUpToDate") {
+      return {
+        message: `已是最新，无需${operation === "merge" ? "合并" : "变基"}`,
+        kind: "info",
+      };
+    }
+    if (variant === "FastForwarded") {
+      const d = outcomeData<{ commits: number }>(o, "FastForwarded")!;
+      return {
+        message:
+          operation === "merge"
+            ? `已将 ${name} 合并到当前分支（快进 ${d.commits} 个提交）`
+            : `已将当前分支变基到 ${name}（快进 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    if (variant === "Integrated") {
+      const d = outcomeData<{
+        commits: number;
+        strategy: "Merge" | "Rebase";
+      }>(o, "Integrated")!;
+      if (operation === "rebase" || d.strategy === "Rebase") {
+        return {
+          message: `已将当前分支变基到 ${name}（重放 ${d.commits} 个提交）`,
+          kind: "success",
+        };
+      }
+      return {
+        message: `已将 ${name} 合并到当前分支（合并 ${d.commits} 个提交）`,
+        kind: "success",
+      };
+    }
+    // Resolved
+    return {
+      message:
+        operation === "merge"
+          ? `已将 ${name} 合并到当前分支`
+          : `已将当前分支变基到 ${name}`,
+      kind: "success",
+    };
+  }
+
+  async function mergeInto(branch: BranchInfo, noFf = false) {
     switching = true;
     error = "";
     try {
       const r = await invoke<UpdateOutcome>("repo_merge_branch", {
         path: repoPath,
-        branch,
+        branch: branchRef(branch),
         options: mergeOptions("Merge"),
+        noFf,
       });
-      if (outcomeVariant(r) === "Conflicted") {
+      const variant = outcomeVariant(r);
+      if (variant === "Conflicted") {
         const d = outcomeData<{ files: string[]; autostash: StashRef | null }>(
           r,
           "Conflicted",
@@ -320,6 +408,20 @@
         onClose();
         return;
       }
+      if (variant === "StashRestoreConflict") {
+        const d = outcomeData<{ files: string[] }>(r, "StashRestoreConflict")!;
+        onConflict?.({ repoPath, files: d.files, autostash: null });
+        onClose();
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = outcomeData<{ error: string }>(r, "SubmoduleSyncFailed")!;
+        onSwitched();
+        error = `合并已完成，但子仓库同步失败：${d.error}`;
+        return;
+      }
+      const notice = noticeForOutcome(r, branch.name, "merge");
+      onNotice?.(notice.message, notice.kind);
       onSwitched();
       onClose();
     } catch (e) {
@@ -329,16 +431,17 @@
     }
   }
 
-  async function rebaseOnto(branch: string) {
+  async function rebaseOnto(branch: BranchInfo) {
     switching = true;
     error = "";
     try {
       const r = await invoke<UpdateOutcome>("repo_rebase_branch", {
         path: repoPath,
-        branch,
+        branch: branchRef(branch),
         options: mergeOptions("Rebase"),
       });
-      if (outcomeVariant(r) === "Conflicted") {
+      const variant = outcomeVariant(r);
+      if (variant === "Conflicted") {
         const d = outcomeData<{ files: string[]; autostash: StashRef | null }>(
           r,
           "Conflicted",
@@ -347,6 +450,20 @@
         onClose();
         return;
       }
+      if (variant === "StashRestoreConflict") {
+        const d = outcomeData<{ files: string[] }>(r, "StashRestoreConflict")!;
+        onConflict?.({ repoPath, files: d.files, autostash: null });
+        onClose();
+        return;
+      }
+      if (variant === "SubmoduleSyncFailed") {
+        const d = outcomeData<{ error: string }>(r, "SubmoduleSyncFailed")!;
+        onSwitched();
+        error = `变基已完成，但子仓库同步失败：${d.error}`;
+        return;
+      }
+      const notice = noticeForOutcome(r, branch.name, "rebase");
+      onNotice?.(notice.message, notice.kind);
       onSwitched();
       onClose();
     } catch (e) {
@@ -356,15 +473,15 @@
     }
   }
 
-  async function showDiff(branch: string) {
+  async function showDiff(branch: BranchInfo) {
     switching = true;
     error = "";
     try {
       const files = await invoke<FileDiff[]>("repo_diff_with_workdir", {
         path: repoPath,
-        rev: branch,
+        rev: branchRef(branch),
       });
-      onShowDiff?.({ branch, files });
+      onShowDiff?.({ branch: branch.name, files });
       onClose();
     } catch (e) {
       error = String(e);
@@ -373,15 +490,22 @@
     }
   }
 
-  async function compareWith(branch: string) {
+  async function compareWith(branch: BranchInfo) {
     switching = true;
     error = "";
     try {
       const cmp = await invoke<{ incoming: LogEntry[]; outgoing: LogEntry[] }>(
         "repo_compare_commits",
-        { path: repoPath, other: branch },
+        { path: repoPath, other: branchRef(branch) },
       );
-      onCompare?.({ branch, incoming: cmp.incoming, outgoing: cmp.outgoing });
+      onCompare?.({
+        repoPath,
+        branch: branch.name,
+        branchRef: branchRef(branch),
+        isRemote: branch.is_remote,
+        incoming: cmp.incoming,
+        outgoing: cmp.outgoing,
+      });
       onClose();
     } catch (e) {
       error = String(e);
@@ -443,7 +567,7 @@
 
   async function createAndSwitch() {
     const name = newBranchName.trim();
-    if (!name) return;
+    if (loading || busy || !name) return;
     switching = true;
     error = "";
     try {
@@ -451,8 +575,9 @@
         path: repoPath,
         name,
         startPoint: newBranchStart || null,
+        switch: true,
       });
-      await invoke("repo_switch_branch", { path: repoPath, name });
+      recordSwitch(name);
       newBranchName = "";
       onSwitched();
       onClose();
@@ -464,19 +589,20 @@
   }
 
   async function deleteBranch(name: string) {
-    if (
-      !(await ask(
-        `确定删除分支 "${name}"?（仅安全删除：已合并 + 非当前分支）`,
-        {
-          title: "删除分支",
-          kind: "warning",
-        },
-      ))
-    )
-      return;
+    if (busy) return;
     switching = true;
     error = "";
     try {
+      if (
+        !(await ask(
+          `确定删除分支 "${name}"?（仅安全删除：已合并 + 非当前分支）`,
+          {
+            title: "删除分支",
+            kind: "warning",
+          },
+        ))
+      )
+        return;
       const undo = await invoke("repo_delete_branch", { path: repoPath, name });
       await load();
       onUndoable?.(repoPath, `已删除分支 ${name}`, undo);
@@ -494,19 +620,20 @@
     if (idx < 0) return;
     const remote = remoteBranch.slice(0, idx);
     const branch = remoteBranch.slice(idx + 1);
-    if (
-      !(await ask(
-        `确定删除远程分支 "${remoteBranch}"?\n这将在远程执行 git push ${remote} --delete ${branch},不可恢复。`,
-        {
-          title: "删除远程分支",
-          kind: "warning",
-        },
-      ))
-    )
-      return;
+    if (busy) return;
     switching = true;
     error = "";
     try {
+      if (
+        !(await ask(
+          `确定删除远程分支 "${remoteBranch}"?\n这将在远程执行 git push ${remote} --delete ${branch},不可恢复。`,
+          {
+            title: "删除远程分支",
+            kind: "warning",
+          },
+        ))
+      )
+        return;
       await invoke("repo_delete_remote_branch", {
         path: repoPath,
         remote,
@@ -540,6 +667,7 @@
     renamingBranch = null;
   }
   async function confirmRename() {
+    if (busy) return;
     const oldName = renamingBranch;
     const newName = renameValue.trim();
     if (!oldName || !newName || newName === oldName) {
@@ -568,7 +696,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !busy) {
       // 先收菜单,再关面板
       if (openMenu !== null) openMenu = null;
       else onClose();
@@ -590,23 +718,32 @@
   role="dialog"
   aria-modal="true"
   tabindex="-1"
-  onclick={onClose}
+  onclick={() => !busy && onClose()}
   onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="bp-panel" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="bp-panel"
+    bind:this={panelEl}
+    onclick={(e) => e.stopPropagation()}
+  >
     <div class="bp-header">
       <h3>分支</h3>
       <button
         class="bp-fetch"
-        disabled={fetching || switching}
+        disabled={loading || busy}
         onclick={doFetch}
         title="git fetch --prune,刷新远程分支"
       >
         {fetching ? "拉取中…" : "⟳ Fetch"}
       </button>
-      <button class="bp-close" onclick={onClose} aria-label="关闭">×</button>
+      <button
+        class="bp-close"
+        disabled={busy}
+        onclick={onClose}
+        aria-label="关闭">×</button
+      >
     </div>
 
     {#if error}
@@ -620,23 +757,23 @@
         type="text"
         bind:value={newBranchName}
         placeholder="+ 新建分支名称"
-        disabled={switching}
+        disabled={busy}
         onkeydown={handleNewKeydown}
       />
       <select
         class="bp-start"
         bind:value={newBranchStart}
-        disabled={switching}
+        disabled={busy}
         title="新分支起点"
       >
         <option value="">起点:当前 HEAD</option>
         {#each branches as b}
-          <option value={b.name}>起点:{b.name}</option>
+          <option value={branchRef(b)}>起点:{b.name}</option>
         {/each}
       </select>
       <button
         class="bp-create-btn"
-        disabled={switching || !newBranchName.trim()}
+        disabled={loading || busy || !newBranchName.trim()}
         onclick={createAndSwitch}
       >
         新建并切换
@@ -651,19 +788,20 @@
         type="text"
         bind:value={search}
         placeholder="搜索分支..."
-        disabled={switching}
+        disabled={busy}
       />
       {#if recentItems.length > 0}
         <p class="bp-group-label">最近</p>
         <ul class="bp-list bp-quick-list">
-          {#each recentItems as name (name)}
+          {#each recentItems as b (branchRef(b))}
             <li class="bp-item">
               <button
                 class="bp-btn bp-quick"
-                disabled={switching}
-                onclick={() => quickSwitch(name)}
+                disabled={busy}
+                onclick={() => quickSwitch(b)}
               >
-                <span class="bp-name">{name}</span>
+                <span class="bp-name" title={b.name}>{b.name}</span>
+                {#if b.is_remote}<span class="bp-checkout">检出</span>{/if}
               </button>
             </li>
           {/each}
@@ -672,14 +810,15 @@
       {#if favoriteItems.length > 0}
         <p class="bp-group-label">收藏</p>
         <ul class="bp-list bp-quick-list">
-          {#each favoriteItems as name (name)}
+          {#each favoriteItems as b (branchRef(b))}
             <li class="bp-item">
               <button
                 class="bp-btn bp-quick"
-                disabled={switching}
-                onclick={() => quickSwitch(name)}
+                disabled={busy}
+                onclick={() => quickSwitch(b)}
               >
-                <span class="bp-name">{name}</span>
+                <span class="bp-name" title={b.name}>{b.name}</span>
+                {#if b.is_remote}<span class="bp-checkout">检出</span>{/if}
               </button>
             </li>
           {/each}
@@ -701,19 +840,19 @@
                     class="bp-rename-input"
                     type="text"
                     bind:value={renameValue}
-                    disabled={switching}
+                    disabled={busy}
                     onkeydown={handleRenameKeydown}
                     autofocus
                   />
                   <button
                     class="bp-rename-ok"
-                    disabled={switching || !renameValue.trim()}
+                    disabled={busy || !renameValue.trim()}
                     onclick={confirmRename}
                     aria-label="确认重命名">✓</button
                   >
                   <button
                     class="bp-rename-cancel"
-                    disabled={switching}
+                    disabled={busy}
                     onclick={cancelRename}
                     aria-label="取消重命名">×</button
                   >
@@ -722,15 +861,17 @@
                 <div class="bp-row">
                   <button
                     class="bp-btn"
-                    disabled={switching || b.is_current}
+                    disabled={busy || b.is_current}
                     onclick={() => switchTo(b.name)}
                   >
-                    <span class="bp-name">{b.name}</span>
+                    <span class="bp-name" title={b.name}>{b.name}</span>
                     {#if b.is_current}
                       <span class="bp-check">✓</span>
                     {/if}
                     {#if b.upstream}
-                      <span class="bp-upstream">{b.upstream}</span>
+                      <span class="bp-upstream" title={b.upstream}
+                        >{b.upstream}</span
+                      >
                     {/if}
                     <span class="bp-stats">
                       {#if b.ahead > 0}<span class="badge ahead"
@@ -743,28 +884,30 @@
                   </button>
                   <button
                     class="bp-more"
-                    disabled={switching}
-                    onclick={() => toggleMenu(b.name)}
+                    disabled={busy}
+                    onclick={() => toggleMenu(b)}
                     aria-haspopup="true"
-                    aria-expanded={openMenu === b.name}
+                    aria-expanded={openMenu === branchRef(b)}
                     aria-label="更多操作 {b.name}"
                     title="更多操作">⋯</button
                   >
                   <button
                     class="bp-fav"
-                    class:bp-fav-on={favoriteBranches.includes(b.name)}
-                    disabled={switching}
-                    onclick={() => toggleFavorite(b.name)}
-                    aria-label={favoriteBranches.includes(b.name)
+                    class:bp-fav-on={favoriteBranches.includes(branchRef(b))}
+                    disabled={busy}
+                    onclick={() => toggleFavorite(b)}
+                    aria-label={favoriteBranches.includes(branchRef(b))
                       ? "取消收藏"
                       : "收藏"}
-                    title={favoriteBranches.includes(b.name)
+                    title={favoriteBranches.includes(branchRef(b))
                       ? "取消收藏"
                       : "收藏"}
-                    >{favoriteBranches.includes(b.name) ? "★" : "☆"}</button
+                    >{favoriteBranches.includes(branchRef(b))
+                      ? "★"
+                      : "☆"}</button
                   >
                 </div>
-                {#if openMenu === b.name}
+                {#if !busy && openMenu === branchRef(b)}
                   <div class="bp-menu">
                     <button
                       class="bp-menu-item"
@@ -779,28 +922,35 @@
                         class="bp-menu-item"
                         onclick={() => {
                           openMenu = null;
-                          mergeInto(b.name);
-                        }}>合并到当前分支</button
+                          mergeInto(b);
+                        }}>将「{b.name}」合并到当前</button
                       >
                       <button
                         class="bp-menu-item"
                         onclick={() => {
                           openMenu = null;
-                          rebaseOnto(b.name);
-                        }}>变基到当前分支</button
+                          mergeInto(b, true);
+                        }}>合并到当前（--no-ff 保留分支记录）</button
                       >
                       <button
                         class="bp-menu-item"
                         onclick={() => {
                           openMenu = null;
-                          showDiff(b.name);
+                          rebaseOnto(b);
+                        }}>将当前分支变基到「{b.name}」</button
+                      >
+                      <button
+                        class="bp-menu-item"
+                        onclick={() => {
+                          openMenu = null;
+                          showDiff(b);
                         }}>与工作区比较</button
                       >
                       <button
                         class="bp-menu-item"
                         onclick={() => {
                           openMenu = null;
-                          compareWith(b.name);
+                          compareWith(b);
                         }}>与当前分支比较</button
                       >
                       <button
@@ -827,37 +977,37 @@
               <div class="bp-row">
                 <button
                   class="bp-btn"
-                  disabled={switching}
+                  disabled={busy}
                   onclick={() => checkoutRemote(b.name)}
                   title="检出为本地跟踪分支"
                 >
-                  <span class="bp-name">{b.name}</span>
+                  <span class="bp-name" title={b.name}>{b.name}</span>
                   <span class="bp-checkout">检出</span>
                 </button>
                 <button
                   class="bp-more"
-                  disabled={switching}
-                  onclick={() => toggleMenu(b.name)}
+                  disabled={busy}
+                  onclick={() => toggleMenu(b)}
                   aria-haspopup="true"
-                  aria-expanded={openMenu === b.name}
+                  aria-expanded={openMenu === branchRef(b)}
                   aria-label="更多操作 {b.name}"
                   title="更多操作">⋯</button
                 >
                 <button
                   class="bp-fav"
-                  class:bp-fav-on={favoriteBranches.includes(b.name)}
-                  disabled={switching}
-                  onclick={() => toggleFavorite(b.name)}
-                  aria-label={favoriteBranches.includes(b.name)
+                  class:bp-fav-on={favoriteBranches.includes(branchRef(b))}
+                  disabled={busy}
+                  onclick={() => toggleFavorite(b)}
+                  aria-label={favoriteBranches.includes(branchRef(b))
                     ? "取消收藏"
                     : "收藏"}
-                  title={favoriteBranches.includes(b.name)
+                  title={favoriteBranches.includes(branchRef(b))
                     ? "取消收藏"
                     : "收藏"}
-                  >{favoriteBranches.includes(b.name) ? "★" : "☆"}</button
+                  >{favoriteBranches.includes(branchRef(b)) ? "★" : "☆"}</button
                 >
               </div>
-              {#if openMenu === b.name}
+              {#if !busy && openMenu === branchRef(b)}
                 <div class="bp-menu">
                   <button
                     class="bp-menu-item"
@@ -867,14 +1017,35 @@
                     class="bp-menu-item"
                     onclick={() => {
                       openMenu = null;
-                      showDiff(b.name);
+                      mergeInto(b);
+                    }}>将「{b.name}」合并到当前</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      mergeInto(b, true);
+                    }}>合并到当前（--no-ff 保留分支记录）</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      rebaseOnto(b);
+                    }}>将当前分支变基到「{b.name}」</button
+                  >
+                  <button
+                    class="bp-menu-item"
+                    onclick={() => {
+                      openMenu = null;
+                      showDiff(b);
                     }}>与工作区比较</button
                   >
                   <button
                     class="bp-menu-item"
                     onclick={() => {
                       openMenu = null;
-                      compareWith(b.name);
+                      compareWith(b);
                     }}>与当前分支比较</button
                   >
                   <button
@@ -1026,9 +1197,9 @@
     margin-left: auto;
   }
   .bp-error {
-    background: rgba(247, 120, 139, 0.12);
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -1077,8 +1248,8 @@
     opacity: 0.4;
   }
   .bp-create-btn {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.25);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.25);
     border-radius: 4px;
     color: var(--text-primary);
     cursor: pointer;
@@ -1088,7 +1259,7 @@
     flex-shrink: 0;
   }
   .bp-create-btn:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.18);
+    background: rgba(var(--neon-rgb), 0.18);
   }
   .bp-create-btn:disabled {
     opacity: 0.4;
@@ -1152,7 +1323,7 @@
     opacity: 0.5;
   }
   .bp-current .bp-btn {
-    background: rgba(88, 166, 255, 0.1);
+    background: rgba(var(--cyan-rgb), 0.1);
   }
   .bp-name {
     flex: 1;
@@ -1185,11 +1356,11 @@
     padding: 1px 7px;
   }
   .ahead {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     color: var(--accent-neon);
   }
   .behind {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
     color: var(--accent-cyan);
   }
 
@@ -1251,7 +1422,7 @@
     color: var(--text-primary);
   }
   .bp-menu-danger:hover {
-    background: rgba(247, 120, 139, 0.15);
+    background: rgba(var(--error-rgb), 0.15);
     color: var(--color-error);
   }
 </style>

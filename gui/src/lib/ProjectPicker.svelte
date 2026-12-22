@@ -4,7 +4,7 @@
   import CloneDialog from "$lib/CloneDialog.svelte";
 
   interface Props {
-    onselect: (path: string) => void;
+    onselect: (path: string) => Promise<void>;
   }
 
   let { onselect }: Props = $props();
@@ -26,9 +26,7 @@
     loading = true;
     error = "";
     try {
-      // 验证路径是否为 git 仓库
-      await invoke("repo_status", { path });
-      onselect(path);
+      await onselect(path);
     } catch (e) {
       error = `无法打开项目: ${e}`;
     } finally {
@@ -40,7 +38,7 @@
     const result = await open({
       directory: true,
       multiple: false,
-      title: "选择 Git 仓库",
+      title: "选择 Git 仓库或工作区目录",
     });
     if (result) {
       await selectProject(result);
@@ -70,7 +68,7 @@
   });
 </script>
 
-<div class="picker-container">
+<div class="picker-modal" inert={showClone}>
   <div class="header">
     <h2>选择项目</h2>
     <div class="header-actions">
@@ -98,8 +96,8 @@
       class="path-input"
       type="text"
       bind:value={pathInput}
-      placeholder="或粘贴仓库路径，回车打开"
-      aria-label="仓库路径"
+      placeholder="粘贴仓库或工作区目录，回车打开"
+      aria-label="仓库或工作区路径"
       disabled={loading}
     />
     <button
@@ -143,26 +141,32 @@
   {:else}
     <div class="empty-state">
       <p>暂无最近打开的项目</p>
-      <p class="hint">点击上方"选择目录"按钮打开 Git 仓库</p>
+      <p class="hint">选择 Git 仓库或包含多个仓库的目录</p>
     </div>
-  {/if}
-
-  {#if showClone}
-    <CloneDialog
-      onClose={() => (showClone = false)}
-      onCloned={(p) => {
-        showClone = false;
-        onselect(p);
-      }}
-    />
   {/if}
 </div>
 
+{#if showClone}
+  <CloneDialog
+    onClose={() => (showClone = false)}
+    onCloned={(p) => {
+      showClone = false;
+      void selectProject(p);
+    }}
+  />
+{/if}
+
 <style>
-  .picker-container {
-    max-width: 800px;
-    margin: 60px auto;
-    padding: 0 20px;
+  .picker-modal {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 84px 44px;
+    box-sizing: border-box;
+    max-width: min(890px, 94%);
+    max-height: 96%;
+    overflow-y: auto;
+    box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
   }
 
   .header {
@@ -195,7 +199,7 @@
     transition: all 0.15s;
   }
   .btn-clone:hover:not(:disabled) {
-    background: rgba(88, 166, 255, 0.12);
+    background: rgba(var(--cyan-rgb), 0.12);
   }
   .btn-clone:disabled {
     opacity: 0.5;
@@ -204,7 +208,7 @@
 
   .btn-browse {
     background: var(--accent-cyan);
-    border: 1px solid #58a6ff;
+    border: 1px solid var(--cyan-strong);
     border-radius: 6px;
     color: var(--text-primary);
     padding: 8px 16px;
@@ -214,7 +218,7 @@
   }
 
   .btn-browse:hover:not(:disabled) {
-    background: #58a6ff;
+    background: var(--cyan-strong);
   }
 
   .btn-browse:disabled {
@@ -246,8 +250,8 @@
   }
 
   .error {
-    background: rgba(247, 120, 139, 0.12);
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     color: var(--color-error);
     padding: 12px;
@@ -308,8 +312,8 @@
   }
 
   .btn-remove {
-    background: rgba(247, 120, 139, 0.15);
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.15);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     color: var(--color-error);
     width: 36px;
@@ -325,8 +329,8 @@
   }
 
   .btn-remove:hover:not(:disabled) {
-    background: rgba(247, 120, 139, 0.18);
-    border-color: rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.18);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
 
   .btn-remove:disabled {

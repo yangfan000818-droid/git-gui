@@ -5,6 +5,70 @@
 
 use crate::{Error, LogEntry, LogOptions, Repo};
 
+/// 提交装饰(分支 / 标签 / HEAD)的类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum CommitRefKind {
+    Head,
+    Local,
+    Remote,
+    Tag,
+}
+
+/// 提交上指向它的一个引用装饰。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct CommitRef {
+    pub name: String,
+    pub kind: CommitRefKind,
+}
+
+/// 解析 `git log --decorate=full` 的 `%D` 输出(逗号分隔的引用列表)。
+pub(crate) fn parse_decorations(raw: &str) -> Vec<CommitRef> {
+    let mut refs = Vec::new();
+    for item in raw.split(", ") {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(target) = item.strip_prefix("HEAD -> ") {
+            let name = target
+                .strip_prefix("refs/heads/")
+                .unwrap_or(target)
+                .to_string();
+            refs.push(CommitRef {
+                name,
+                kind: CommitRefKind::Head,
+            });
+        } else if item == "HEAD" {
+            refs.push(CommitRef {
+                name: "HEAD".to_string(),
+                kind: CommitRefKind::Head,
+            });
+        } else if let Some(tag) = item.strip_prefix("tag: refs/tags/") {
+            refs.push(CommitRef {
+                name: tag.to_string(),
+                kind: CommitRefKind::Tag,
+            });
+        } else if let Some(name) = item.strip_prefix("refs/heads/") {
+            refs.push(CommitRef {
+                name: name.to_string(),
+                kind: CommitRefKind::Local,
+            });
+        } else if let Some(name) = item.strip_prefix("refs/remotes/") {
+            // 过滤远程符号引用(如 origin/HEAD)。
+            if !name.ends_with("/HEAD") {
+                refs.push(CommitRef {
+                    name: name.to_string(),
+                    kind: CommitRefKind::Remote,
+                });
+            }
+        }
+        // 其它引用(refs/stash、refs/notes/... 等)忽略。
+    }
+    refs
+}
+
 /// 一条图形连线:从当前行的 lane 走到下一行的 lane。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -26,6 +90,10 @@ pub struct GraphCommit {
     pub lane: usize,
     /// 本行所有活跃 lane 到下一行的连线(每条活跃 lane 一条 edge)。
     pub edges: Vec<GraphEdge>,
+    /// 指向本提交的分支 / 标签 / HEAD 引用。
+    pub refs: Vec<CommitRef>,
+    /// 是否为合并提交(父提交数 > 1)。
+    pub is_merge: bool,
 }
 
 /// 多 root 合并图中的一个 commit:lane 已按 root 段偏移,edges 含其他 root 的 pass-through 竖线。
@@ -46,6 +114,10 @@ pub struct MergedGraphCommit {
     pub repo_label: String,
     /// 该提交所属仓库的绝对路径,供前端定位操作。
     pub repo_path: String,
+    /// 指向本提交的分支 / 标签 / HEAD 引用。
+    pub refs: Vec<CommitRef>,
+    /// 是否为合并提交(父提交数 > 1)。
+    pub is_merge: bool,
 }
 
 /// 一个 root(主仓或子仓)的元信息,供前端上色 / stripe / 仓库切换。
@@ -64,6 +136,9 @@ pub struct RootMeta {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MergedGraphLog {
+    pub warnings: Vec<String>,
+    /// 共享同一提交的多个克隆需同时校验仓库路径和 SHA。
+    pub anchor_repo_path: Option<String>,
     /// 选中 root 列表(含各自 lane 段偏移),供前端 laneToRoot 映射。
     pub roots: Vec<RootMeta>,
     /// 合并图提交(全局 lane / edges);带 skip 时为 [skip, skip+max_count) 增量窗口。
@@ -91,7 +166,8 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
     let mut args = vec![
         "log",
         "--topo-order",
-        "--pretty=format:%H%x00%P%x00%h%x00%s%x00%an%x00%ar",
+        "--decorate=full",
+        "--pretty=format:%H%x00%P%x00%h%x00%s%x00%an%x00%ar%x00%D",
         &max_count_str,
     ];
 
@@ -109,14 +185,9 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
         args.push("--regexp-ignore-case");
     }
 
-    let branch_str;
-    if let Some(ref b) = opts.branch {
-        branch_str = b.clone();
-        args.push(&branch_str);
-    } else {
-        args.push("--all"); // 「全部分支」= 所有 ref(对标 WebStorm),否则只查 HEAD
-    }
-
+    let branch = opts.history_ref();
+    args.push(branch.as_deref().unwrap_or("--all"));
+    args.push("--");
     let output = repo.git(&args)?;
 
     let raw_commits: Vec<RawCommit> = output
@@ -124,7 +195,7 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
         .filter_map(|line| {
             let line = line.trim_end_matches('\r');
             let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() != 6 {
+            if parts.len() != 7 {
                 return None;
             }
             let parents: Vec<String> = if parts[1].is_empty() {
@@ -139,6 +210,7 @@ pub(crate) fn log_topology(repo: &Repo, opts: &LogOptions) -> Result<GraphLog, E
                 subject: parts[3].to_string(),
                 author: parts[4].to_string(),
                 date: parts[5].to_string(),
+                refs: parse_decorations(parts[6]),
             })
         })
         .collect();
@@ -206,6 +278,8 @@ fn compute_topology(raw_commits: &[RawCommit]) -> Vec<GraphCommit> {
             entry,
             lane: commit_lane,
             edges,
+            refs: raw.refs.clone(),
+            is_merge: raw.parents.len() > 1,
         });
     }
 
@@ -374,7 +448,7 @@ pub(crate) struct RepoInput {
 /// 把多个 root 的仓内序列合并成一张**紧凑共享车道**图(对标 WebStorm 多 root)。
 ///
 /// 先按 %at 多路归并(只从各仓队首出,严格保持仓内拓扑),再在合并流上跑**一套**车道分配:
-/// 跨 root 的 full_sha 互不相同、parent 只引用同仓 → 车道天然按 root 分,但空槽跨 root 复用、
+/// 用 root + SHA 区分不同克隆或 worktree 的同一提交,空槽跨 root 复用、
 /// 紧凑排布(宽度 = 同时活跃车道数,而非各仓最大宽度之和,避免稀疏区留大空隙)。节点按
 /// repo_index 上色,每条 edge 记 `edge_roots`(该 edge 所在车道的 root)供前端逐边上色。
 /// 调用方需保证 `repos` 已按 repo_index 升序(主仓在前),且只含选中 root。
@@ -400,22 +474,24 @@ pub(crate) fn compute_multi_root_topology(repos: &[RepoInput]) -> MergedGraphLog
         let repo = &repos[*pos];
         let ri = repo.index;
 
-        let commit_lane = assign_lane(&mut lanes, &mut lane_root, &raw.full_sha, ri);
+        let sha = format!("{ri}:{}", raw.full_sha);
+        let parents: Vec<_> = raw.parents.iter().map(|p| format!("{ri}:{p}")).collect();
+        let commit_lane = assign_lane(&mut lanes, &mut lane_root, &sha, ri);
         let lanes_before = lanes.clone();
         let lane_root_before = lane_root.clone();
-        clear_duplicate_lanes_root(&mut lanes, &mut lane_root, &raw.full_sha, commit_lane);
-        if raw.parents.is_empty() {
+        clear_duplicate_lanes_root(&mut lanes, &mut lane_root, &sha, commit_lane);
+        if parents.is_empty() {
             lanes[commit_lane] = None;
             lane_root[commit_lane] = None;
         } else {
-            lanes[commit_lane] = Some(raw.parents[0].clone());
+            lanes[commit_lane] = Some(parents[0].clone());
             lane_root[commit_lane] = Some(ri);
-            for parent_sha in &raw.parents[1..] {
+            for parent_sha in &parents[1..] {
                 place_parent(&mut lanes, &mut lane_root, parent_sha, ri);
             }
         }
         let lanes_after = lanes.clone();
-        let edges = build_edges(&lanes_before, &lanes_after, commit_lane, &raw.parents);
+        let edges = build_edges(&lanes_before, &lanes_after, commit_lane, &parents);
         // 每条 edge 的 root:本 commit 自身车道归当前 root,其余 pass-through 车道归其原 owner。
         let edge_roots: Vec<usize> = edges
             .iter()
@@ -446,11 +522,15 @@ pub(crate) fn compute_multi_root_topology(repos: &[RepoInput]) -> MergedGraphLog
             repo_index: ri,
             repo_label: repo.label.clone(),
             repo_path: repo.path.clone(),
+            refs: raw.refs.clone(),
+            is_merge: raw.parents.len() > 1,
         });
     }
 
     // anchor/窗口切片由调用方(log_multi_root_topology)按 opts.skip 处理,这里恒返回全量。
     MergedGraphLog {
+        warnings: Vec::new(),
+        anchor_repo_path: None,
         roots,
         commits,
         anchor: None,
@@ -557,7 +637,7 @@ fn clear_duplicate_lanes_root(
     }
 }
 
-/// 解析多 root 取数的 git 输出(format `%H\0%P\0%h\0%s\0%an\0%ar\0%at`)为带时间戳的 RawCommit。
+/// 解析多 root 取数的 git 输出(format `%H\0%P\0%h\0%s\0%an\0%ar\0%at\0%D`)为带时间戳的 RawCommit。
 /// 放本模块以复用私有 RawCommit;供 `log::log_multi_root_topology` 调用。
 pub(crate) fn parse_topo_raw_with_ts(output: &str) -> Vec<(i64, RawCommit)> {
     output
@@ -565,7 +645,7 @@ pub(crate) fn parse_topo_raw_with_ts(output: &str) -> Vec<(i64, RawCommit)> {
         .filter_map(|line| {
             let line = line.trim_end_matches('\r');
             let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() != 7 {
+            if parts.len() != 8 {
                 return None;
             }
             let parents: Vec<String> = if parts[1].is_empty() {
@@ -583,6 +663,7 @@ pub(crate) fn parse_topo_raw_with_ts(output: &str) -> Vec<(i64, RawCommit)> {
                     subject: parts[3].to_string(),
                     author: parts[4].to_string(),
                     date: parts[5].to_string(),
+                    refs: parse_decorations(parts[7]),
                 },
             ))
         })
@@ -601,6 +682,7 @@ pub(crate) struct RawCommit {
     subject: String,
     author: String,
     date: String,
+    refs: Vec<CommitRef>,
 }
 
 #[cfg(test)]
@@ -615,6 +697,7 @@ mod tests {
             subject: String::new(),
             author: String::new(),
             date: String::new(),
+            refs: Vec::new(),
         }
     }
 
@@ -1107,10 +1190,10 @@ mod tests {
 
     #[test]
     fn multi_parse_topo_raw_with_ts() {
-        // format `%H\x00%P\x00%h\x00%s\x00%an\x00%ar\x00%at`,7 字段;一条 merge(2 parents)、一条 root(无 parent)。
+        // format `%H\x00%P\x00%h\x00%s\x00%an\x00%ar\x00%at\x00%D`,8 字段;一条 merge(2 parents)、一条 root(无 parent)。
         // 用 \x00 而非 \0:\0 后紧跟数字(如 `\02 days`、`\01700000002`)会被 rustc 当作八进制转义而警告。
-        let out = "AAA\x00BBB CCC\x00aaa\x00subj A\x00alice\x002 days ago\x001700000002\n\
-                   BBB\x00\x00bbb\x00subj B\x00bob\x003 days ago\x001700000001";
+        let out = "AAA\x00BBB CCC\x00aaa\x00subj A\x00alice\x002 days ago\x001700000002\x00HEAD -> refs/heads/main, tag: refs/tags/v1\n\
+                   BBB\x00\x00bbb\x00subj B\x00bob\x003 days ago\x001700000001\x00";
         let parsed = parse_topo_raw_with_ts(out);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, 1700000002);
@@ -1119,8 +1202,119 @@ mod tests {
         assert_eq!(parsed[0].1.short_sha, "aaa");
         assert_eq!(parsed[0].1.subject, "subj A");
         assert_eq!(parsed[0].1.date, "2 days ago");
+        assert_eq!(
+            parsed[0].1.refs,
+            vec![
+                CommitRef {
+                    name: "main".into(),
+                    kind: CommitRefKind::Head,
+                },
+                CommitRef {
+                    name: "v1".into(),
+                    kind: CommitRefKind::Tag,
+                },
+            ]
+        );
         assert_eq!(parsed[1].0, 1700000001);
         assert_eq!(parsed[1].1.parents, Vec::<String>::new());
+        assert!(parsed[1].1.refs.is_empty());
+    }
+
+    #[test]
+    fn parse_decorations_empty() {
+        assert!(parse_decorations("").is_empty());
+    }
+
+    #[test]
+    fn parse_decorations_head_branch() {
+        assert_eq!(
+            parse_decorations("HEAD -> refs/heads/feat/x"),
+            vec![CommitRef {
+                name: "feat/x".into(),
+                kind: CommitRefKind::Head,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_decorations_detached_head() {
+        assert_eq!(
+            parse_decorations("HEAD"),
+            vec![CommitRef {
+                name: "HEAD".into(),
+                kind: CommitRefKind::Head,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_decorations_remote_head_filtered() {
+        assert!(parse_decorations("refs/remotes/origin/HEAD").is_empty());
+        assert_eq!(
+            parse_decorations("refs/remotes/origin/HEAD, refs/remotes/origin/main"),
+            vec![CommitRef {
+                name: "origin/main".into(),
+                kind: CommitRefKind::Remote,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_decorations_tag() {
+        assert_eq!(
+            parse_decorations("tag: refs/tags/v1.0"),
+            vec![CommitRef {
+                name: "v1.0".into(),
+                kind: CommitRefKind::Tag,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_decorations_multiple_refs_and_skip_irrelevant() {
+        let raw = "HEAD -> refs/heads/main, refs/heads/dev, refs/remotes/origin/main, tag: refs/tags/v1, refs/stash, refs/notes/commits";
+        assert_eq!(
+            parse_decorations(raw),
+            vec![
+                CommitRef {
+                    name: "main".into(),
+                    kind: CommitRefKind::Head,
+                },
+                CommitRef {
+                    name: "dev".into(),
+                    kind: CommitRefKind::Local,
+                },
+                CommitRef {
+                    name: "origin/main".into(),
+                    kind: CommitRefKind::Remote,
+                },
+                CommitRef {
+                    name: "v1".into(),
+                    kind: CommitRefKind::Tag,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn is_merge_flag_reflects_parent_count() {
+        let raws = &[raw("A", &["B", "C"]), raw("B", &["C"]), raw("C", &[])];
+        let result = compute_topology(raws);
+        assert!(result[0].is_merge);
+        assert!(!result[1].is_merge);
+        assert!(!result[2].is_merge);
+
+        let repos = &[repo_input(
+            0,
+            vec![
+                rts(3, "A", &["B", "C"]),
+                rts(2, "B", &["C"]),
+                rts(1, "C", &[]),
+            ],
+        )];
+        let merged = compute_multi_root_topology(repos);
+        assert!(merged.commits[0].is_merge);
+        assert!(!merged.commits[1].is_merge);
     }
 
     // 取一组 commit 用到的最大 lane 号(含 edge 端点)。

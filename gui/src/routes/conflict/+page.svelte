@@ -3,124 +3,178 @@
   // emit conflict-done 通知主窗刷新并自关。可自由调整大小 / 全屏。
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { applyTitleBar } from "$lib/titleBar";
+  import { applyAppearance } from "$lib/appearance";
+  import { watchGlassRegions } from "$lib/glass";
+  import { installCyberEffects } from "$lib/cyberEffects";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { ask } from "@tauri-apps/plugin-dialog";
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import ConflictView from "$lib/ConflictView.svelte";
+  import {
+    classifyContinueOutcome,
+    detectStaleReason,
+  } from "$lib/conflictState";
+  import type {
+    AppearanceSettings,
+    ConflictFile,
+    ConflictState,
+    IntegrationKind,
+    StashRef,
+  } from "$lib/gitTypes";
   import "../../lib/themes.css";
 
-  interface StashRef {
-    label: string;
-  }
-  type IntegrationKind = "Merge" | "Rebase" | "CherryPick" | "Revert" | "None";
-  interface ConflictState {
-    kind: IntegrationKind;
-    files: { path: string; kind: string }[];
-    autostash: StashRef | null;
+  interface ConflictContext {
+    path: string;
+    initial_file: string | null;
   }
 
   let path = $state("");
   let initialFile = $state<string | undefined>(undefined);
-  let files = $state<string[]>([]);
+  let files = $state<ConflictFile[]>([]);
   let autostash = $state<StashRef | null>(null);
+  let restoreWarning = $state<string | null>(null);
   let kind = $state<IntegrationKind>("None");
   let stashRestore = $derived(kind === "None");
+  // 记录本窗口自身已解决的文件路径,供 probeStale 区分"自己刚解的"与"外部变动"。
+  let resolvedPaths = $state<Set<string>>(new Set());
   let ready = $state(false);
   let error = $state("");
   let notice = $state(""); // 非错误提示(如多提交变基推进到下一个冲突)
-  // 窗口内容已过期(整合在别处结束 / 外部新增了冲突文件);提示用户刷新,不自动重挂打断操作。
+  // 窗口内容已过期(整合在别处结束 / 外部改动了冲突文件);提示用户刷新,不自动重挂打断操作。
   let stale = $state("");
   let dirty = $state(false); // ConflictView 上报:编辑页有未写入的取舍
   let busy = $state(false); // 继续 / 放弃进行中
+  let opBusy = $state(false); // 编辑、选边、撤销或确认中
+  let pendingContext = $state<ConflictContext | null>(null);
+  let retryContext: ConflictContext | undefined;
+  let completed = $state<"resolved" | "aborted" | null>(null);
+  let notified = false;
   let reloadKey = $state(0); // 上下文变化 / 多提交再冲突时强制 ConflictView 重挂
+  let contextSeq = 0; // 请求序号:防止连发 conflict-context-changed 乱序响应覆盖新上下文
 
-  async function applyAppearance() {
+  async function loadAppearance() {
     try {
-      const s = await invoke<{
-        theme: string;
-        density: string;
-        font_size: string;
-        background_transparency: number;
-      }>("get_settings");
-      const b = document.body;
-      b.setAttribute("data-theme", s.theme || "neon-dark");
-      b.setAttribute("data-density", s.density || "comfortable");
-      b.setAttribute("data-font-size", s.font_size || "medium");
-      const transparency = Math.min(
-        100,
-        Math.max(0, s.background_transparency ?? 30),
-      );
-      b.style.setProperty("--window-bg-alpha", String(1 - transparency / 100));
-      applyTitleBar(s.theme, transparency);
+      const s = await invoke<AppearanceSettings>("get_settings");
+      applyAppearance(s);
     } catch {
-      document.body.setAttribute("data-theme", "neon-dark");
+      applyAppearance({ theme: "neon-dark" });
     }
-  }
-
-  async function loadState() {
-    const cs = await invoke<ConflictState>("repo_conflict_state", { path });
-    kind = cs.kind;
-    files = cs.files.map((f) => f.path);
-    autostash = cs.autostash;
   }
 
   // 重获焦点时静默探测:窗口只在 onMount / 上下文切换时取过状态,期间用户可能在终端
   // 解决了冲突,或在主窗 banner 放弃了整合。只提示,不自动重挂——重挂会丢正在做的取舍。
-  async function probeStale() {
-    if (!ready || !path || busy) return;
+  async function probeStale(): Promise<boolean> {
+    if (!ready || !path || busy || opBusy || completed) return false;
+    const seq = contextSeq;
+    const resolved = resolvedPaths;
     try {
-      const cs = await invoke<ConflictState>("repo_conflict_state", { path });
-      // 整合已在别处收尾(完成或放弃):本窗口的继续 / 放弃都已失去对象。
-      // stash 还原模式本就 kind=None,无从区分,跳过这一判定。
-      if (!stashRestore && cs.kind === "None") {
-        stale = "本次整合已在别处结束(已完成或已放弃),此窗口的内容已过期。";
-        return;
-      }
-      const added = cs.files.filter((f) => !files.includes(f.path));
-      if (added.length > 0) {
-        stale = `检测到 ${added.length} 个新的冲突文件,点「刷新」重新载入。`;
-        return;
-      }
-      stale = "";
+      const cs = await invoke<ConflictState>("repo_conflict_state", {
+        path,
+      });
+      if (
+        seq !== contextSeq ||
+        resolved !== resolvedPaths ||
+        busy ||
+        opBusy ||
+        completed
+      )
+        return false;
+      stale = detectStaleReason(
+        {
+          kind,
+          files,
+          autostashLabel: autostash?.label ?? null,
+          resolvedPaths,
+        },
+        cs,
+      );
+      return stale !== "";
     } catch {
       // 探测失败不打扰用户,保持现状。
+      return false;
     }
   }
 
   // 重载会重建 ConflictView,正在进行的取舍会丢 → 先确认。
-  async function reloadContext() {
-    if (dirty) {
-      const ok = await ask(
-        "当前文件有未写入的取舍,载入新的冲突上下文会丢弃它们。确定继续?",
-        { title: "未保存", kind: "warning" },
-      );
-      if (!ok) return;
-      dirty = false;
+  async function reloadContext(overrideCtx?: ConflictContext) {
+    if (completed) return;
+    if (busy || opBusy) {
+      if (overrideCtx) pendingContext = overrideCtx;
+      return;
     }
-    await loadContext();
+    const sameTarget =
+      ready &&
+      overrideCtx &&
+      overrideCtx.path === path &&
+      (overrideCtx.initial_file ?? undefined) === initialFile;
+    if (sameTarget) {
+      const isStale = await probeStale();
+      if (!dirty && isStale) {
+        await loadContext(overrideCtx);
+      }
+      return;
+    }
+    if (dirty) {
+      opBusy = true;
+      try {
+        const ok = await ask(
+          "当前文件有未写入的取舍,载入新的冲突上下文会丢弃它们。确定继续?",
+          { title: "未保存", kind: "warning" },
+        );
+        if (!ok) return;
+        dirty = false;
+      } finally {
+        opBusy = false;
+      }
+    }
+    if (overrideCtx) {
+      void invoke("sync_conflict_context", {
+        path: overrideCtx.path,
+        initialFile: overrideCtx.initial_file,
+      }).catch(() => {});
+    }
+    await loadContext(overrideCtx);
   }
 
-  async function loadContext() {
+  // 处理操作期间主窗最后一次打开请求,避免卸载正在写入的编辑器。
+  $effect(() => {
+    if (!pendingContext || busy || opBusy || completed) return;
+    const next = pendingContext;
+    pendingContext = null;
+    untrack(() => void reloadContext(next));
+  });
+
+  async function loadContext(overrideCtx?: ConflictContext) {
+    const seq = ++contextSeq;
+    retryContext = overrideCtx;
     ready = false;
     error = "";
     notice = "";
     stale = "";
     try {
-      const ctx = await invoke<{
-        path: string;
-        initial_file: string | null;
-      } | null>("get_conflict_context");
+      const ctx =
+        overrideCtx ??
+        (await invoke<ConflictContext | null>("get_conflict_context"));
+      if (seq !== contextSeq) return;
       if (!ctx) {
         error = "无冲突上下文";
         return;
       }
+      const cs = await invoke<ConflictState>("repo_conflict_state", {
+        path: ctx.path,
+      });
+      if (seq !== contextSeq) return;
       path = ctx.path;
       initialFile = ctx.initial_file ?? undefined;
-      await loadState();
+      kind = cs.kind;
+      files = cs.files;
+      autostash = cs.autostash;
+      restoreWarning = cs.restore_warning ?? null;
+      resolvedPaths = new Set();
       reloadKey++;
       ready = true;
     } catch (e) {
+      if (seq !== contextSeq) return;
       error = String(e);
     }
   }
@@ -128,11 +182,25 @@
   let unlisten: UnlistenFn | null = null;
   let unlistenClose: UnlistenFn | null = null;
   let unlistenFocus: UnlistenFn | null = null;
+  let unlistenAppearance: UnlistenFn | null = null;
+  let cleanupGlass: (() => void) | undefined;
+  let cleanupCyberEffects: (() => void) | undefined;
   onMount(async () => {
-    await applyAppearance();
-    unlisten = await listen("conflict-context-changed", () => {
-      void reloadContext();
-    });
+    cleanupGlass = watchGlassRegions();
+    cleanupCyberEffects = installCyberEffects();
+    await loadAppearance();
+    unlistenAppearance = await listen<AppearanceSettings>(
+      "appearance-changed",
+      (e) => {
+        if (e.payload) applyAppearance(e.payload);
+      },
+    );
+    unlisten = await listen<ConflictContext | null>(
+      "conflict-context-changed",
+      (e) => {
+        void reloadContext(e.payload ?? undefined);
+      },
+    );
     // 切出去(终端解冲突 / 主窗放弃整合)再切回来 → 探测一次,对标主窗的 focus 刷新。
     unlistenFocus = await getCurrentWindow().onFocusChanged(
       ({ payload: focused }) => {
@@ -141,15 +209,21 @@
     );
     // 关窗前确认:未写入的取舍不能被一个红叉静默吞掉。
     unlistenClose = await getCurrentWindow().onCloseRequested(async (e) => {
+      if (opBusy || (busy && !notified)) {
+        e.preventDefault();
+        return;
+      }
       if (!dirty) return;
       e.preventDefault(); // 必须在 await 之前调用才生效
-      const ok = await ask("有未写入的取舍,关闭窗口会丢弃。确定关闭?", {
-        title: "未保存",
-        kind: "warning",
-      });
-      if (ok) {
-        dirty = false;
-        await getCurrentWindow().destroy(); // close() 会再次触发本回调
+      opBusy = true;
+      try {
+        const ok = await ask("有未写入的取舍,关闭窗口会丢弃。确定关闭?", {
+          title: "未保存",
+          kind: "warning",
+        });
+        if (ok) await getCurrentWindow().destroy();
+      } finally {
+        opBusy = false;
       }
     });
     await loadContext();
@@ -158,16 +232,30 @@
     unlisten?.();
     unlistenClose?.();
     unlistenFocus?.();
+    unlistenAppearance?.();
+    cleanupGlass?.();
+    cleanupCyberEffects?.();
   });
 
+  // Git 命令已成功。通知或关窗失败时,重试只补上尚未执行成功的步骤。
   async function finishAndClose(action: "resolved" | "aborted") {
+    completed = action;
+    stale = "";
     dirty = false; // 已落盘,别再拦关窗
-    await emit("conflict-done", { path, action });
-    await getCurrentWindow().close();
+    error = "";
+    try {
+      if (!notified) {
+        await emit("conflict-done", { path, action });
+        notified = true;
+      }
+      await getCurrentWindow().close();
+    } catch (e) {
+      error = (notified ? "关闭窗口失败" : "通知主窗口失败") + "：" + String(e);
+    }
   }
 
   async function doContinue() {
-    if (busy) return;
+    if (busy || opBusy || completed) return;
     busy = true;
     error = "";
     notice = "";
@@ -180,19 +268,25 @@
           autostash,
           recurseSubmodules: false,
         });
-        // 仍冲突 → 重载续解,不关窗。两种成因看文件列表变没变区分,
-        // 否则用户只看到窗口一闪回到清单页、列表还变了,完全不知道发生了什么。
-        if (typeof r === "object" && r !== null && "Conflicted" in r) {
-          const next =
-            (r as { Conflicted: { files: string[] } }).Conflicted.files ?? [];
-          const unchanged =
-            next.length === files.length &&
-            next.every((f) => files.includes(f));
-          await loadState();
-          reloadKey++;
-          notice = unchanged
-            ? "git 认为这些文件仍未解决(可能被外部改动了),请重新处理后再继续。"
-            : `上一段整合已完成,下一个提交又产生了冲突,已载入新的 ${files.length} 个冲突文件。`;
+        const outcome = classifyContinueOutcome(r);
+        // 仍冲突 → 重载续解,不关窗。清空 initialFile,避免下一轮变基含同名文件时再次强跳编辑器。
+        if (outcome.kind === "conflicted") {
+          await loadContext({ path, initial_file: null });
+          if (!ready) return;
+          notice =
+            kind === "Rebase"
+              ? `当前变基步骤有 ${files.length} 个冲突文件。不同提交可能修改同一文件，请按当前版本处理。`
+              : `已重新载入当前的 ${files.length} 个冲突文件，请解决后继续。`;
+          return;
+        }
+        if (outcome.kind === "stash_restore_conflict") {
+          await loadContext({ path, initial_file: null });
+          if (!ready) return;
+          notice = `整合已完成，但还原暂存改动时产生了 ${files.length} 个冲突文件，请继续解决后点「完成还原」。`;
+          return;
+        }
+        if (outcome.kind === "submodule_sync_failed") {
+          error = `主仓库整合已完成，但子仓库同步失败：\n${outcome.error}`;
           return;
         }
       }
@@ -205,15 +299,15 @@
   }
 
   async function doAbort() {
-    if (busy) return;
+    if (busy || opBusy || completed) return;
     const msg = stashRestore
       ? "确定放弃还原？工作区回到整合后状态,你的改动仍保留在 stash 里可重试。"
       : "确定放弃本次整合？工作区将回到整合前的状态。";
-    if (!(await ask(msg, { title: "放弃", kind: "warning" }))) return;
     busy = true;
     error = "";
     notice = "";
     try {
+      if (!(await ask(msg, { title: "放弃", kind: "warning" }))) return;
       if (stashRestore) {
         await invoke("abort_stash_restore_cmd", { path });
       } else {
@@ -229,35 +323,61 @@
 </script>
 
 <div class="conflict-window">
+  <div class="titlebar-drag-region" data-tauri-drag-region></div>
   {#if error}
     <pre class="cw-error">{error}</pre>
   {/if}
   {#if notice}
     <p class="cw-notice" role="status">{notice}</p>
   {/if}
+  {#if ready && !completed && restoreWarning}
+    <pre
+      class="cw-error"
+      role="alert">部分改动还原失败，解决冲突后将保留 stash。{"\n"}{restoreWarning}</pre>
+  {/if}
   {#if stale}
     <div class="cw-stale" role="status">
       <span>{stale}</span>
-      <button class="cw-stale-btn" onclick={() => void reloadContext()}
-        >刷新</button
+      <button
+        class="cw-stale-btn"
+        disabled={busy || opBusy}
+        onclick={() => void reloadContext()}>刷新</button
       >
     </div>
   {/if}
-  {#if ready}
+  {#if completed}
+    {#if error}
+      {@const action = completed}
+      <div class="cw-loading">
+        <button class="cw-stale-btn" onclick={() => finishAndClose(action)}
+          >重试</button
+        >
+      </div>
+    {/if}
+  {:else if ready}
     {#key reloadKey}
       <ConflictView
         {path}
         conflictFiles={files}
         {autostash}
         {initialFile}
-        {stashRestore}
+        {restoreWarning}
+        integrationKind={kind}
+        bind:opBusy
         onContinue={doContinue}
         onAbort={doAbort}
-        onReload={reloadContext}
+        onReload={() => reloadContext()}
         onDirtyChange={(d) => (dirty = d)}
+        onResolvedPathsChange={(s) => (resolvedPaths = s)}
       />
     {/key}
-  {:else if !error}
+  {:else if error}
+    <div class="cw-loading">
+      <button class="cw-stale-btn" onclick={() => loadContext(retryContext)}
+        >重试</button
+      >
+    </div>
+  {:else}
     <p class="cw-loading">加载冲突…</p>
   {/if}
 </div>
@@ -267,9 +387,14 @@
   :global(body) {
     height: 100%;
     margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
   }
   .conflict-window {
-    height: 100vh;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     background: var(--bg-base, #0d1117);
@@ -277,12 +402,23 @@
     font-family:
       -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
+
+  /* 透明窗口的内容区轮廓：不参与布局，始终压在内容之上 */
+  .conflict-window::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    border: 0.5px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    pointer-events: none;
+    z-index: 100000;
+  }
   .cw-error {
-    background: #3a1d1d;
-    border: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--error-rgb), 0.25);
     border-radius: 6px;
     padding: 8px 12px;
-    color: var(--color-error, #f7788b);
+    color: var(--color-error);
     white-space: pre-wrap;
     font-size: 12px;
     margin: 12px;
@@ -292,8 +428,8 @@
     padding: 16px;
   }
   .cw-notice {
-    background: rgba(88, 166, 255, 0.12);
-    border: 1px solid rgba(88, 166, 255, 0.3);
+    background: rgba(var(--cyan-rgb), 0.12);
+    border: 1px solid rgba(var(--cyan-rgb), 0.3);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--text-primary, #e6edf3);
@@ -304,8 +440,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    background: rgba(210, 153, 34, 0.12);
-    border: 1px solid rgba(210, 153, 34, 0.35);
+    background: rgba(var(--warn-rgb), 0.12);
+    border: 1px solid rgba(var(--warn-rgb), 0.35);
     border-radius: 6px;
     padding: 8px 12px;
     color: var(--text-primary, #e6edf3);
@@ -326,6 +462,6 @@
     cursor: pointer;
   }
   .cw-stale-btn:hover {
-    border-color: var(--accent-cyan, #58a6ff);
+    border-color: var(--accent-cyan);
   }
 </style>

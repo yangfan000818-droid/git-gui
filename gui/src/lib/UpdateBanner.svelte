@@ -144,8 +144,8 @@
     align-items: center;
     gap: 10px;
     padding: 6px 14px;
-    background: rgba(86, 211, 100, 0.12);
-    border-bottom: 1px solid rgba(86, 211, 100, 0.25);
+    background: rgba(var(--neon-rgb), 0.12);
+    border-bottom: 1px solid rgba(var(--neon-rgb), 0.25);
     font-size: 12px;
     color: var(--text-primary);
     flex-shrink: 0;
@@ -155,7 +155,7 @@
     min-width: 0;
   }
   .ub-text b {
-    color: var(--accent-neon, #56d364);
+    color: var(--accent-neon);
   }
   .ub-err {
     color: var(--color-error);
@@ -167,17 +167,17 @@
   }
   .ub-install {
     flex-shrink: 0;
-    background: rgba(86, 211, 100, 0.16);
-    border: 1px solid rgba(86, 211, 100, 0.3);
+    background: rgba(var(--neon-rgb), 0.16);
+    border: 1px solid rgba(var(--neon-rgb), 0.3);
     border-radius: 4px;
-    color: var(--accent-neon, #56d364);
+    color: var(--accent-neon);
     cursor: pointer;
     font-size: 11px;
     padding: 4px 14px;
     font-weight: 600;
   }
   .ub-install:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.28);
+    background: rgba(var(--neon-rgb), 0.28);
   }
   .ub-install:disabled {
     opacity: 0.6;
@@ -217,8 +217,8 @@
     max-height: 220px;
     overflow-y: auto;
     padding: 6px 14px 8px 38px;
-    background: rgba(86, 211, 100, 0.06);
-    border-bottom: 1px solid rgba(86, 211, 100, 0.25);
+    background: rgba(var(--neon-rgb), 0.06);
+    border-bottom: 1px solid rgba(var(--neon-rgb), 0.25);
     font-size: 12px;
     line-height: 1.6;
     color: var(--text-secondary);

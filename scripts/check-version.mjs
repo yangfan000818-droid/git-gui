@@ -8,6 +8,7 @@ const packageJsonPath = path.join(repoRoot, "gui/package.json");
 const packageLockPath = path.join(repoRoot, "gui/package-lock.json");
 const tauriConfigPath = path.join(repoRoot, "gui/src-tauri/tauri.conf.json");
 const cargoManifestPath = path.join(repoRoot, "gui/src-tauri/Cargo.toml");
+const cliManifestPath = path.join(repoRoot, "crates/gitsail-cli/Cargo.toml");
 
 const readJson = (filePath) => JSON.parse(readFileSync(filePath, "utf8"));
 const packageVersion = readJson(packageJsonPath).version;
@@ -22,9 +23,15 @@ const cargoMetadata = JSON.parse(
 const cargoPackage = cargoMetadata.packages.find(
   (pkg) => path.resolve(pkg.manifest_path) === cargoManifestPath,
 );
+const cliPackage = cargoMetadata.packages.find(
+  (pkg) => path.resolve(pkg.manifest_path) === cliManifestPath,
+);
 
 if (!cargoPackage) {
   throw new Error(`Cargo package not found for ${cargoManifestPath}`);
+}
+if (!cliPackage) {
+  throw new Error(`Cargo package not found for ${cliManifestPath}`);
 }
 
 const versions = {
@@ -32,6 +39,7 @@ const versions = {
   "gui/package-lock.json": packageLockVersion,
   "gui/src-tauri/Cargo.toml": cargoPackage.version,
   "gui/src-tauri/tauri.conf.json": tauriVersion,
+  "crates/gitsail-cli/Cargo.toml": cliPackage.version,
 };
 const uniqueVersions = new Set(Object.values(versions));
 

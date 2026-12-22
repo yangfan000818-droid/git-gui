@@ -54,11 +54,11 @@ pub(crate) fn commit_paths(
         return Err(Error::Precondition("没有要提交的文件".into()));
     }
 
-    let mut add_args: Vec<&str> = vec!["add", "--"];
+    let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
     add_args.extend(paths.iter().map(|p| p.as_str()));
     repo.git(&add_args)?;
 
-    let mut args: Vec<&str> = vec!["commit", "-m", message];
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "commit", "-m", message];
     if no_verify {
         args.push("--no-verify");
     }

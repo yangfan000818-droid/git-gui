@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-/// AI Key 仅属于当前应用进程，不访问系统凭据存储或配置文件。
+/// AI Key 的进程内缓存；持久化由 settings.json 负责（文件权限 600），不访问系统凭据存储。
 #[derive(Default)]
 pub(crate) struct SessionApiKey(Mutex<Option<String>>);
 

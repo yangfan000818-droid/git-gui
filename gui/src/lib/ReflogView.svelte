@@ -46,31 +46,34 @@
 
   // 把当前分支移回某条 reflog 状态。
   async function restore(e: ReflogEntry) {
+    if (busy) return;
+    const mode = resetMode;
+    const targetPath = path;
     const modes: Record<string, string> = {
       Soft: "改动保留在暂存区",
       Mixed: "改动退回工作区（未暂存，不丢失）",
       Hard: "⚠ 丢弃工作区与暂存区的所有未提交改动（不可恢复）",
     };
-    if (
-      !(await ask(
-        `把当前分支移到 ${e.selector}（${e.sha}）：${modes[resetMode]}。确定?`,
-        { title: "重置到此", kind: "warning" },
-      ))
-    )
-      return;
-    // Hard 二次确认
-    if (
-      resetMode === "Hard" &&
-      !(await ask("硬重置会永久丢弃未提交的改动，不可恢复。确认?", {
-        title: "二次确认:硬重置",
-        kind: "warning",
-      }))
-    )
-      return;
     busy = true;
     error = "";
     try {
-      await invoke("repo_reset", { path, sha: e.full_sha, mode: resetMode });
+      if (
+        !(await ask(
+          `把当前分支移到 ${e.selector}（${e.sha}）：${modes[mode]}。确定?`,
+          { title: "重置到此", kind: "warning" },
+        ))
+      )
+        return;
+      // Hard 二次确认
+      if (
+        mode === "Hard" &&
+        !(await ask("硬重置会永久丢弃未提交的改动，不可恢复。确认?", {
+          title: "二次确认:硬重置",
+          kind: "warning",
+        }))
+      )
+        return;
+      await invoke("repo_reset", { path: targetPath, sha: e.full_sha, mode });
       await load();
       onChanged();
     } catch (e) {
@@ -80,7 +83,7 @@
     }
   }
 
-  // 先收起模式选择,确认后再执行
+  // 先选定条目和模式，再请求确认。
   function prepareRestore(e: ReflogEntry) {
     pendingEntry = e;
     showModePicker = true;
@@ -278,9 +281,9 @@
     padding: 0 18px 8px;
   }
   .rl-error {
-    background: rgba(247, 120, 139, 0.12);
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: rgba(var(--error-rgb), 0.12);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -344,8 +347,8 @@
     flex-shrink: 0;
   }
   .rl-restore:hover:not(:disabled) {
-    background: rgba(88, 166, 255, 0.12);
-    border-color: rgba(88, 166, 255, 0.2);
+    background: rgba(var(--cyan-rgb), 0.12);
+    border-color: rgba(var(--cyan-rgb), 0.2);
     color: var(--accent-cyan);
   }
   .rl-restore:disabled {
@@ -396,8 +399,8 @@
     margin-top: 8px;
   }
   .rl-mode-confirm {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.25);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.25);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -405,14 +408,14 @@
     padding: 5px 14px;
   }
   .rl-mode-confirm:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.18);
+    background: rgba(var(--neon-rgb), 0.18);
   }
   .rl-mode-confirm.danger {
-    background: rgba(247, 120, 139, 0.15);
-    border-color: rgba(247, 120, 139, 0.3);
+    background: rgba(var(--error-rgb), 0.15);
+    border-color: rgba(var(--error-rgb), 0.3);
   }
   .rl-mode-confirm.danger:hover:not(:disabled) {
-    background: rgba(247, 120, 139, 0.22);
+    background: rgba(var(--error-rgb), 0.22);
   }
   .rl-mode-confirm:disabled {
     opacity: 0.4;

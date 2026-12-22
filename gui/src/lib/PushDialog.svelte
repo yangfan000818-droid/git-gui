@@ -17,6 +17,7 @@
     remote_ahead: LogEntry[];
   }
   interface Progress {
+    opId: string;
     phase: string;
     percent: number | null;
     raw: string;
@@ -39,6 +40,8 @@
   let preview = $state<PushPreview | null>(null);
   let error = $state("");
   let forceWithLease = $state(false);
+  let confirming = $state(false);
+  let destroyed = false;
   let progress = $state<Progress | null>(null);
   let opId = $state("");
   let cancelled = $state(false);
@@ -58,35 +61,43 @@
   }
 
   async function doPush() {
-    if (!preview?.upstream) return;
+    if (phase !== "preview" || confirming || !preview?.upstream) return;
     // 强制推送是危险操作:二次确认。分叉时在文案中点名将覆盖的远端提交数。
-    if (
-      forceWithLease &&
-      !(await ask(
-        `确定对「${label}」强制推送(--force-with-lease)?\n` +
-          (preview.remote_ahead.length > 0
-            ? `这将覆盖远端 ${preview.upstream} 上的 ${preview.remote_ahead.length} 个提交。\n`
-            : `它会用本地分支覆盖远端 ${preview.upstream}。\n`) +
-          `仅当远端未被他人推进时才会成功(--force-with-lease 保护)。`,
-        { title: "强制推送", kind: "warning" },
-      ))
-    )
-      return;
+    if (forceWithLease) {
+      confirming = true;
+      try {
+        const approved = await ask(
+          `确定对「${label}」强制推送(--force-with-lease)?\n` +
+            (preview.remote_ahead.length > 0
+              ? `这将覆盖远端 ${preview.upstream} 上的 ${preview.remote_ahead.length} 个提交。\n`
+              : `它会用本地分支覆盖远端 ${preview.upstream}。\n`) +
+            `仅当远端未被他人推进时才会成功(--force-with-lease 保护)。`,
+          { title: "强制推送", kind: "warning" },
+        );
+        if (!approved || destroyed) return;
+      } catch (e) {
+        error = String(e);
+        return;
+      } finally {
+        confirming = false;
+      }
+    }
 
     phase = "pushing";
     error = "";
     result = null;
     cancelled = false;
     progress = null;
-    opId = crypto.randomUUID();
     try {
       unlisten = await listen<Progress>("push-progress", (e) => {
-        progress = e.payload;
+        if (e.payload.opId === opId) progress = e.payload;
       });
     } catch {
       // 监听失败不阻塞推送
     }
     try {
+      if (destroyed || cancelled) return;
+      opId = crypto.randomUUID();
       const r = await invoke<PushOutcome>("repo_push_streaming", {
         path,
         opId,
@@ -105,21 +116,23 @@
         phase = "preview";
       }
     } catch (e) {
-      if (cancelled) {
+      if (cancelled && String(e) === "操作已取消") {
         onClose(false);
         return;
       }
       error = String(e);
       phase = "preview";
     } finally {
+      opId = "";
       cleanup();
     }
   }
 
   function cancelPush() {
-    if (phase !== "pushing") return;
+    if (phase !== "pushing" || cancelled) return;
     cancelled = true;
     if (opId) invoke("cancel_op", { opId });
+    else onClose(false);
   }
 
   function cleanup() {
@@ -139,7 +152,10 @@
   }
 
   onMount(loadPreview);
-  onDestroy(cleanup);
+  onDestroy(() => {
+    destroyed = true;
+    cleanup();
+  });
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -199,7 +215,10 @@
           <pre class="pd-progress-raw">{progress.raw}</pre>
         {/if}
         <div class="pd-actions">
-          <button class="pd-btn pd-btn-danger" onclick={cancelPush}>取消</button
+          <button
+            class="pd-btn pd-btn-danger"
+            disabled={cancelled}
+            onclick={cancelPush}>取消</button
           >
         </div>
       </div>
@@ -247,7 +266,11 @@
       {/if}
 
       <label class="pd-force" title="安全强制推送:仅当远端未被他人推进时才覆盖">
-        <input type="checkbox" bind:checked={forceWithLease} />
+        <input
+          type="checkbox"
+          disabled={confirming}
+          bind:checked={forceWithLease}
+        />
         强制推送(--force-with-lease)
       </label>
 
@@ -256,7 +279,8 @@
         <button
           class="pd-btn pd-btn-primary"
           class:pd-btn-danger={forceWithLease}
-          disabled={preview.commits.length === 0 && !forceWithLease}
+          disabled={confirming ||
+            (preview.commits.length === 0 && !forceWithLease)}
           onclick={doPush}
         >
           {forceWithLease ? "强制推送" : "推送"}
@@ -315,9 +339,9 @@
     cursor: default;
   }
   .pd-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -382,9 +406,9 @@
   .pd-diverged {
     margin: 6px 18px 0;
     padding: 8px 10px;
-    border: 1px solid rgba(247, 120, 139, 0.3);
+    border: 1px solid rgba(var(--error-rgb), 0.3);
     border-radius: 6px;
-    background: rgba(247, 120, 139, 0.08);
+    background: rgba(var(--error-rgb), 0.08);
   }
   .pd-diverged-head {
     margin: 0 0 4px;
@@ -430,7 +454,7 @@
     cursor: default;
   }
   .pd-btn-primary {
-    background: rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
     border-color: var(--accent-neon);
     color: var(--accent-neon);
   }
@@ -439,8 +463,8 @@
     color: #000;
   }
   .pd-btn-danger {
-    background: rgba(247, 120, 139, 0.18);
-    border-color: rgba(247, 120, 139, 0.4);
+    background: rgba(var(--error-rgb), 0.18);
+    border-color: rgba(var(--error-rgb), 0.4);
     color: #fff;
   }
   .pd-btn-danger:hover:not(:disabled) {

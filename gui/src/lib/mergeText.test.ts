@@ -6,6 +6,7 @@ import {
   nlTerm,
   regionResultText,
   splitLines,
+  swapRegionSides,
   type MergeRegion,
 } from "./mergeText";
 
@@ -68,6 +69,22 @@ describe("regionResultText", () => {
     expect(regionResultText(r, "both", "")).toBe("o\nt");
   });
 
+  it("冲突取两者(先右后左):theirs 在前、ours 在后", () => {
+    const r = conflict(["o\n"], ["t\n"]);
+    expect(regionResultText(r, "both_reversed", "")).toBe("t\no\n");
+  });
+
+  it("冲突取两者(先右后左):theirs 末行无换行时补换行,ours 末尾保持原样", () => {
+    const r = conflict(["o"], ["t"]);
+    expect(regionResultText(r, "both_reversed", "")).toBe("t\no");
+    expect(
+      regionResultText(conflict(["o\n"], ["t"]), "both_reversed", ""),
+    ).toBe("t\no\n");
+    expect(
+      regionResultText(conflict(["o"], ["t\n"]), "both_reversed", ""),
+    ).toBe("t\no");
+  });
+
   it("冲突 edited 使用编辑文本", () => {
     const r = conflict(["o\n"], ["t\n"]);
     expect(regionResultText(r, "edited", "x\n")).toBe("x\n");
@@ -75,6 +92,14 @@ describe("regionResultText", () => {
 });
 
 describe("mergeResult", () => {
+  it("保留末段手工编辑的换行选择，切换到整文件模式时结果一致", () => {
+    const regions = [conflict(["o"], ["t"]), conflict(["deleted"], [])];
+    for (const value of ["final", "final\n"]) {
+      expect(mergeResult(regions, ["edited", "right"], [value])).toBe(value);
+      expect(manualDraft(regions, ["edited", "right"], [value])).toBe(value);
+    }
+  });
+
   // 回归 cdb5187:块内手动编辑删掉末尾换行后,下一段整段粘到这一行末尾。
   it("编辑块末尾缺换行时,下一段不粘到同一行", () => {
     const regions = [
@@ -101,6 +126,35 @@ describe("mergeResult", () => {
   });
 });
 
+describe("swapRegionSides", () => {
+  it("变基时交换左右版本并同步单边区域类型", () => {
+    const regions: MergeRegion[] = [
+      { kind: "OursOnly", ours: ["target\n"], base: ["b\n"], theirs: ["b\n"] },
+      { kind: "TheirsOnly", ours: ["b\n"], base: ["b\n"], theirs: ["local\n"] },
+      conflict(["target conflict\n"], ["local conflict\n"]),
+    ];
+    const displayed = swapRegionSides(regions);
+    expect(displayed).toEqual([
+      {
+        kind: "TheirsOnly",
+        ours: ["b\n"],
+        base: ["b\n"],
+        theirs: ["target\n"],
+      },
+      { kind: "OursOnly", ours: ["local\n"], base: ["b\n"], theirs: ["b\n"] },
+      conflict(["local conflict\n"], ["target conflict\n"]),
+    ]);
+    expect(mergeResult(displayed, ["applied", "applied", "left"], [])).toBe(
+      "target\nlocal\nlocal conflict\n",
+    );
+    expect(
+      manualDraft(displayed, ["applied", "applied", "undecided"], [], true),
+    ).toContain(
+      "<<<<<<< theirs\nlocal conflict\n||||||| base\n=======\ntarget conflict\n>>>>>>> ours\n",
+    );
+  });
+});
+
 describe("manualDraft", () => {
   it("未决冲突写成 zdiff3 标记,已决区域用结果文本", () => {
     const regions = [
@@ -115,6 +169,27 @@ describe("manualDraft", () => {
         "o2\n",
     );
     expect(hasConflictMarkers(draft)).toBe(true);
+  });
+
+  it("both_reversed 在 manualDraft 中与 mergeResult 结果一致(含换行边界)", () => {
+    const regions = [
+      unchanged(["head\n"]),
+      conflict(["o"], ["t"]),
+      unchanged(["tail\n"]),
+    ];
+    for (const reversed of [false, true]) {
+      const draft = manualDraft(
+        regions,
+        ["applied", "both_reversed", "applied"],
+        [],
+        reversed,
+      );
+      expect(draft).toBe("head\nt\no\ntail\n");
+      expect(draft).toBe(
+        mergeResult(regions, ["applied", "both_reversed", "applied"], []),
+      );
+      expect(hasConflictMarkers(draft)).toBe(false);
+    }
   });
 });
 

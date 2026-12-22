@@ -44,4 +44,7 @@ describe("wordDiffLines", () => {
   it("行数与原文一致(末尾换行不多出空行)", () => {
     expect(wordDiffLines("a\nb\n", "a\nb\n")).toHaveLength(2);
   });
+  it("空串返回空数组(避免三栏空侧幻影行号偏移)", () => {
+    expect(wordDiffLines("", "a\nb\n")).toEqual([]);
+  });
 });

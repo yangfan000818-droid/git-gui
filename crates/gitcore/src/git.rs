@@ -1,12 +1,23 @@
 use crate::error::Error;
+use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 /// 进程级附加环境变量,注入到之后每一次 git 调用(见 [`set_process_env`])。
 static PROCESS_ENV: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// 进程级终端模式开关:默认 false(GUI 模式,禁用终端提示、Windows 下不弹黑框)。
+static TERMINAL_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 切换终端模式:CLI 宿主在交互终端下启用后,允许 git / ssh 提示凭据,
+/// 且 Windows 下不设 CREATE_NO_WINDOW 以继承当前控制台。默认 false(GUI 模式)。
+pub fn set_terminal_mode(enabled: bool) {
+    TERMINAL_MODE.store(enabled, Ordering::SeqCst);
+}
 
 /// 设置注入到每次 git 调用的附加环境变量(整体替换)。供宿主注入 askpass 等
 /// 进程级配置;gitcore 自身不关心其含义。
@@ -22,9 +33,10 @@ pub fn set_process_env(vars: Vec<(String, String)>) {
 ///   不在启动 GUI 的终端上挂起等输入(askpass 优先于终端提示,不受影响)。
 /// - Windows 预置 `CREATE_NO_WINDOW`,避免每次 spawn 闪黑框。
 fn git_command() -> Command {
+    let terminal = TERMINAL_MODE.load(Ordering::SeqCst);
     let mut cmd = Command::new("git");
     #[cfg(windows)]
-    {
+    if !terminal {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let _ = cmd.creation_flags(CREATE_NO_WINDOW);
@@ -34,8 +46,10 @@ fn git_command() -> Command {
         "core.quotepath=false",
         "-c",
         "log.showSignature=false",
-    ])
-    .env("GIT_TERMINAL_PROMPT", "0");
+    ]);
+    if !terminal {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
     for (k, v) in PROCESS_ENV.read().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env(k, v);
     }
@@ -57,12 +71,82 @@ pub(crate) fn check_available() -> Result<(), Error> {
     }
 }
 
-/// 一次 git 调用的原始结果。
+/// 进程内按仓库归一化路径串行化写操作,避免跨文件并发 resolve/unresolve/continue 抢占 index.lock。
+pub(crate) fn with_repo_write_lock<T>(
+    workdir: &Path,
+    f: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let repo_lock = {
+        let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// 一次 git 调用的原始结果(UTF-8 lossy stdout)。
 pub(crate) struct Output {
     pub success: bool,
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// 一次 git 调用的原始字节结果(保留 stdout 原始字节,供二进制/编码检测)。
+pub(crate) struct RawOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// 判定是否为外部进程短暂占锁导致的 index.lock 冲突。
+fn is_index_lock_contention(stderr: &str) -> bool {
+    stderr.contains("index.lock") && stderr.contains("File exists")
+}
+
+/// 执行 git 并返回原始字节;遇 index.lock 短暂竞争时按退避重试最多 4 次。
+fn exec_git_raw(workdir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<RawOutput, Error> {
+    const BACKOFF_MS: [u64; 4] = [50, 100, 200, 400];
+    let mut attempt = 0usize;
+    loop {
+        // --no-optional-locks:禁止为可选优化获取锁(主要是 status 刷新 stat cache 时回写 index)。
+        // GUI 后台高频 status 与前台 git 写操作会争抢 index.lock,且每次回写 index 都触发文件监视
+        // 事件 → 刷新风暴;禁掉可选锁可显著减少这类抖动。必需的锁(commit/add 等)不受影响。
+        let mut cmd = git_command();
+        cmd.arg("--no-optional-locks")
+            .args(args)
+            .current_dir(workdir);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success()
+            && is_index_lock_contention(&stderr)
+            && attempt < BACKOFF_MS.len()
+        {
+            std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+            attempt += 1;
+            continue;
+        }
+        return Ok(RawOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr,
+        });
+    }
+}
+
+/// 跑 git 并保留原始 stdout 字节;非零退出不视为错误。
+pub(crate) fn run_checked_bytes(workdir: &Path, args: &[&str]) -> Result<RawOutput, Error> {
+    exec_git_raw(workdir, args, &[])
 }
 
 /// 跑 git;非零退出 → Err(Error::Git)。用于"必须成功"的命令。
@@ -91,22 +175,12 @@ pub(crate) fn run_checked_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<Output, Error> {
-    // --no-optional-locks:禁止为可选优化获取锁(主要是 status 刷新 stat cache 时回写 index)。
-    // GUI 后台高频 status 与前台 git 写操作会争抢 index.lock,且每次回写 index 都触发文件监视
-    // 事件 → 刷新风暴;禁掉可选锁可显著减少这类抖动。必需的锁(commit/add 等)不受影响。
-    let mut cmd = git_command();
-    cmd.arg("--no-optional-locks")
-        .args(args)
-        .current_dir(workdir);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let output = cmd.output()?;
+    let raw = exec_git_raw(workdir, args, env)?;
     Ok(Output {
-        success: output.status.success(),
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        success: raw.success,
+        code: raw.code,
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: raw.stderr,
     })
 }
 
@@ -193,7 +267,15 @@ pub(crate) fn run_streaming(
     on_progress: &mut dyn FnMut(Progress),
     cancel: &CancelToken,
 ) -> Result<Output, Error> {
-    let mut child = git_command()
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut cmd = git_command();
+    // push --porcelain 的拒绝原因也会随 locale 翻译。
+    if args.first() == Some(&"push") {
+        cmd.env("LC_ALL", "C");
+    }
+    let mut child = cmd
         .args(args)
         .current_dir(workdir)
         .stdout(Stdio::piped())

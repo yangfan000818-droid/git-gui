@@ -4,6 +4,7 @@
 
   interface StashEntry {
     reff: string;
+    oid: string;
     message: string;
     branch: string;
   }
@@ -24,6 +25,7 @@
     onClose,
     onChanged,
     onUndoable,
+    onConflict,
   }: {
     repos: StashRepo[];
     initialPath: string;
@@ -31,6 +33,8 @@
     onChanged: () => void;
     // 危险操作完成后上抛撤销凭据(由 +page 出带「撤销」按钮的 toast)。
     onUndoable?: (repoPath: string, message: string, action: unknown) => void;
+    // 弹出 stash 产生冲突时打开独立冲突解决窗口。
+    onConflict?: (repoPath: string) => void;
   } = $props();
 
   // 当前操作的目标仓库;初始为打开时选中的仓,之后仅由用户在下拉中切换(刻意只取初值)。
@@ -41,10 +45,12 @@
       : (repos[0]?.path ?? initialPath),
   );
   let targetRepo = $derived(repos.find((r) => r.path === targetPath));
-  let changedFiles = $derived(targetRepo?.unstaged ?? []);
-  let hasChanges = $derived(
-    (targetRepo?.unstaged.length ?? 0) + (targetRepo?.staged.length ?? 0) > 0,
-  );
+  let changedFiles = $derived.by(() => {
+    if (!targetRepo) return [];
+    const files = [...targetRepo.unstaged, ...targetRepo.staged];
+    return [...new Map(files.map((file) => [file.path, file])).values()];
+  });
+  let hasChanges = $derived(changedFiles.length > 0);
 
   let stashes = $state<StashEntry[]>([]);
   let loading = $state(true);
@@ -141,6 +147,7 @@
   async function load() {
     const id = ++reqId;
     loading = true;
+    stashes = [];
     error = "";
     try {
       const result = await invoke<StashEntry[]>("repo_stashes", {
@@ -156,6 +163,7 @@
 
   // 储藏当前工作区改动(含未跟踪);成功后刷新列表 + 外部(工作区已清空)。
   async function createStash() {
+    if (busy || !hasChanges) return;
     busy = true;
     error = "";
     try {
@@ -165,6 +173,7 @@
         paths: null,
       });
       newMessage = "";
+      selectedFiles = new Set();
       await load();
       onChanged();
     } catch (e) {
@@ -176,7 +185,7 @@
 
   // 储藏选中文件
   async function createSelectiveStash() {
-    if (selectedFiles.size === 0) return;
+    if (busy || selectedFiles.size === 0) return;
     busy = true;
     error = "";
     try {
@@ -204,23 +213,28 @@
   }
 
   // 应用(保留 stash):改动回到工作区,关闭面板让用户在改动列表查看。
-  async function apply(reff: string) {
-    const s = stashes.find((x) => x.reff === reff);
-    const label = s?.message || reff;
-    if (
-      !(await ask(`确定应用 stash「${label}」? 应用会修改当前工作区文件。`, {
-        title: "应用 Stash",
-        kind: "warning",
-      }))
-    )
-      return;
+  async function apply({ reff, oid, message: label }: StashEntry) {
+    if (busy) return;
+    const path = targetPath;
     busy = true;
     error = "";
     try {
-      await invoke("repo_stash_apply", { path: targetPath, reff });
+      if (
+        !(await ask(
+          `确定应用 stash「${label || reff}」? 应用会修改当前工作区文件。`,
+          {
+            title: "应用 Stash",
+            kind: "warning",
+          },
+        ))
+      )
+        return;
+      await invoke("repo_stash_apply", { path, reff, oid });
       onChanged();
       onClose();
     } catch (e) {
+      await load();
+      onChanged();
       error = String(e);
     } finally {
       busy = false;
@@ -228,52 +242,70 @@
   }
 
   // 弹出(应用 + 删除);冲突则改动带标记留工作区,提示去改动列表解决。
-  async function pop(reff: string) {
+  async function pop({ reff, oid }: StashEntry) {
+    if (busy) return;
     busy = true;
     error = "";
     try {
       const r = await invoke<PopResult>("repo_stash_pop", {
         path: targetPath,
         reff,
+        oid,
       });
       if (typeof r === "object" && "Conflict" in r) {
+        onChanged();
+        if (onConflict) {
+          onConflict(targetPath);
+          return;
+        }
         await message(
           "弹出时有冲突,改动已带冲突标记留在工作区,请在改动列表中解决。",
           { title: "弹出有冲突", kind: "warning" },
         );
+        onClose();
+        return;
       }
       onChanged();
       onClose();
     } catch (e) {
+      await load();
+      onChanged();
       error = String(e);
     } finally {
       busy = false;
     }
   }
 
-  async function drop(reff: string, message: string) {
-    if (
-      !(await ask(`确定丢弃 stash「${message}」?(完成后可短暂撤销)`, {
-        title: "丢弃 Stash",
-        kind: "warning",
-      }))
-    )
-      return;
+  async function drop({ reff, oid, message }: StashEntry) {
+    if (busy) return;
+    const path = targetPath;
     busy = true;
     error = "";
     try {
-      const undo = await invoke("repo_stash_drop", { path: targetPath, reff });
+      if (
+        !(await ask(`确定丢弃 stash「${message}」?(完成后可短暂撤销)`, {
+          title: "丢弃 Stash",
+          kind: "warning",
+        }))
+      )
+        return;
+      const undo = await invoke("repo_stash_drop", { path, reff, oid });
       await load();
-      onUndoable?.(targetPath, `已丢弃储藏「${message}」`, undo);
+      onUndoable?.(path, `已丢弃储藏「${message}」`, undo);
     } catch (e) {
+      await load();
       error = String(e);
     } finally {
       busy = false;
     }
   }
 
+  function requestClose() {
+    if (!busy) onClose();
+  }
+
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape") requestClose();
   }
 
   // 目标仓库变化时重新加载 stash 列表,并清掉跨仓已无效的文件勾选。
@@ -290,7 +322,7 @@
   role="dialog"
   aria-modal="true"
   tabindex="-1"
-  onclick={onClose}
+  onclick={requestClose}
   onkeydown={handleKeydown}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -298,7 +330,12 @@
   <div class="sv-panel" onclick={(e) => e.stopPropagation()}>
     <div class="sv-header">
       <h3>Stash 储藏</h3>
-      <button class="sv-close" onclick={onClose} aria-label="关闭">×</button>
+      <button
+        class="sv-close"
+        disabled={busy}
+        onclick={requestClose}
+        aria-label="关闭">×</button
+      >
     </div>
 
     {#if error}
@@ -395,19 +432,19 @@
               <button
                 class="sv-apply"
                 disabled={busy}
-                onclick={() => apply(s.reff)}
+                onclick={() => apply(s)}
                 title="应用此储藏,保留在列表中(git stash apply)">应用</button
               >
               <button
                 class="sv-pop"
                 disabled={busy}
-                onclick={() => pop(s.reff)}
+                onclick={() => pop(s)}
                 title="应用并从列表删除(git stash pop)">弹出</button
               >
               <button
                 class="sv-drop"
                 disabled={busy}
-                onclick={() => drop(s.reff, s.message)}
+                onclick={() => drop(s)}
                 title="丢弃此储藏(git stash drop)">丢弃</button
               >
             </div>
@@ -520,9 +557,9 @@
     color: var(--text-primary);
   }
   .sv-error {
-    background: #3a1d1d;
-    border-top: 1px solid rgba(247, 120, 139, 0.25);
-    border-bottom: 1px solid rgba(247, 120, 139, 0.25);
+    background: var(--danger-bg);
+    border-top: 1px solid rgba(var(--error-rgb), 0.25);
+    border-bottom: 1px solid rgba(var(--error-rgb), 0.25);
     padding: 8px 18px;
     color: var(--color-error);
     font-size: 12px;
@@ -579,8 +616,8 @@
     opacity: 0.5;
   }
   .sv-create-btn {
-    background: rgba(86, 211, 100, 0.12);
-    border: 1px solid rgba(86, 211, 100, 0.12);
+    background: rgba(var(--neon-rgb), 0.12);
+    border: 1px solid rgba(var(--neon-rgb), 0.12);
     border-radius: 4px;
     color: #fff;
     cursor: pointer;
@@ -597,8 +634,8 @@
     cursor: default;
   }
   .sv-all-btn {
-    background: rgba(86, 211, 100, 0.06);
-    border: 1px solid rgba(86, 211, 100, 0.18);
+    background: rgba(var(--neon-rgb), 0.06);
+    border: 1px solid rgba(var(--neon-rgb), 0.18);
     border-radius: 4px;
     color: var(--text-secondary);
     cursor: pointer;
@@ -612,8 +649,8 @@
       color 0.15s;
   }
   .sv-all-btn:hover:not(:disabled) {
-    background: rgba(86, 211, 100, 0.14);
-    border-color: rgba(86, 211, 100, 0.35);
+    background: rgba(var(--neon-rgb), 0.14);
+    border-color: rgba(var(--neon-rgb), 0.35);
     color: #fff;
   }
   .sv-all-btn:disabled {

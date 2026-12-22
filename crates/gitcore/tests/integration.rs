@@ -68,6 +68,433 @@ fn cleanup(dirs: &[&PathBuf]) {
 }
 
 #[test]
+fn workspace_discovery_stops_at_roots_and_accepts_worktree_files() {
+    let base = unique_dir("workspace-discovery");
+    assert!(gitcore::discover_project(&base)
+        .unwrap_err()
+        .to_string()
+        .contains("未找到 Git 仓库"));
+    let first = base.join("team").join("web");
+    std::fs::create_dir_all(&first).unwrap();
+    git(&first, &["init", "-q", "-b", "main"]);
+    git(&first, &["config", "user.email", "t@t"]);
+    git(&first, &["config", "user.name", "t"]);
+    write(&first, "f.txt", "base");
+    commit_all(&first, "base");
+    git(&first, &["init", "-q", "nested"]);
+    git(&base, &["init", "-q", "node_modules/ignored"]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&first, base.join("alias")).unwrap();
+    let single = gitcore::discover_project(&base).unwrap();
+    assert!(single.roots.is_empty());
+    assert_eq!(single.path, first);
+    let second = base.join("另一个工作树");
+    git(
+        &first,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+        ],
+    );
+    let project = gitcore::discover_project(&base).unwrap();
+    assert_eq!(project.path, base);
+    assert_eq!(project.roots.len(), 2);
+    assert_eq!(
+        project.roots[0].name,
+        Path::new("team").join("web").to_string_lossy()
+    );
+    assert_eq!(project.roots[1].path, second);
+    let (git_dir, common_dir) = Repo::open(&second).unwrap().git_directories().unwrap();
+    assert!(git_dir.join("HEAD").is_file());
+    assert_ne!(git_dir, common_dir);
+    assert_eq!(
+        common_dir.canonicalize().unwrap(),
+        first.join(".git").canonicalize().unwrap()
+    );
+    let src = first.join("src");
+    std::fs::create_dir(&src).unwrap();
+    assert_eq!(
+        gitcore::discover_project(&src)
+            .unwrap()
+            .path
+            .canonicalize()
+            .unwrap(),
+        first.canonicalize().unwrap()
+    );
+    assert!(gitcore::discover_project(&first).unwrap().roots.is_empty());
+    let opts = UpdateOptions::default();
+    assert!(matches!(
+        Repo::open(&first)
+            .unwrap()
+            .update_workspace_root(&opts)
+            .unwrap(),
+        gitcore::SubmoduleUpdate::SkippedNoUpstream
+    ));
+    assert!(matches!(
+        Repo::open(&second)
+            .unwrap()
+            .update_workspace_root(&opts)
+            .unwrap(),
+        gitcore::SubmoduleUpdate::SkippedDetached
+    ));
+    assert!(!base.join(".git").exists());
+    cleanup(&[&base]);
+}
+
+#[test]
+fn workspace_submodules_keep_nested_paths_and_independent_state() {
+    let base = unique_dir("workspace-modules");
+    let dep = init_repo("workspace-dep");
+    let module = init_repo("workspace-module");
+    write(&dep, "shared.txt", "original");
+    commit_all(&dep, "shared");
+    let add_submodule = |parent: &PathBuf, source: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                path,
+            ],
+        );
+        commit_all(parent, "link");
+    };
+    let nested = "shared 组件";
+    let rel = "submodules/api";
+    add_submodule(&module, &dep, nested);
+    for name in ["admin", "customer"] {
+        let root = base.join(name);
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "test"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        add_submodule(&root, &module, rel);
+    }
+    let project = gitcore::discover_project(&base).unwrap();
+    assert_eq!(project.roots.len(), 2);
+    let admin = &project.roots[0].path;
+    let customer = &project.roots[1].path;
+    git(
+        admin,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    write(&admin.join(rel).join(nested), "shared.txt", "modified");
+
+    let left = Repo::open(admin).unwrap();
+    let right = Repo::open(customer).unwrap();
+    let state = left.status().unwrap();
+    let api = &state.submodules[0];
+    assert_eq!(api.path, Path::new(rel));
+    let child = &api.snapshot.as_ref().unwrap().submodules[0];
+    assert_eq!(child.path, Path::new(nested));
+    assert_eq!(child.status, gitcore::SubmoduleStatus::Dirty);
+    assert_eq!(
+        child.snapshot.as_ref().unwrap().files[0].path,
+        Path::new("shared.txt")
+    );
+    let other = right
+        .status()
+        .unwrap()
+        .submodules
+        .remove(0)
+        .snapshot
+        .unwrap();
+    assert_eq!(
+        other.submodules[0].status,
+        gitcore::SubmoduleStatus::Uninitialized
+    );
+    assert!(other.submodules[0].snapshot.is_none());
+    let missing = Repo::open(customer.join(rel)).unwrap();
+    assert!(Repo::open(customer.join(rel).join(nested)).is_err());
+    assert!(missing
+        .update_submodule_on_branch(Path::new(nested), &UpdateOptions::default())
+        .is_err());
+    assert_eq!(
+        left.log_multi_root_topology(&Default::default())
+            .unwrap()
+            .roots
+            .len(),
+        3
+    );
+    assert_eq!(
+        right
+            .log_multi_root_topology(&Default::default())
+            .unwrap()
+            .roots
+            .len(),
+        2
+    );
+    cleanup(&[&base, &dep, &module]);
+}
+
+#[test]
+fn workspace_same_paths_and_shared_history_keep_their_own_targets() {
+    let base = unique_dir("workspace-pair");
+    let remote = bare_remote("workspace-origin");
+    let a = base.join("a");
+    let b = base.join("b");
+    for root in [&a, &b] {
+        std::fs::create_dir(root).unwrap();
+        git(root, &["clone", "-q", remote.to_str().unwrap(), "."]);
+        git(root, &["config", "user.email", "t@t"]);
+        git(root, &["config", "user.name", "t"]);
+        if root == &a {
+            write(root, "same.txt", "base");
+            commit_all(root, "common");
+            git(root, &["push", "-q", "-u", "origin", "main"]);
+        }
+    }
+    let project = gitcore::discover_project(&base).unwrap();
+    let roots = &project.roots;
+    let left = Repo::open(&roots[0].path).unwrap();
+    let right = Repo::open(&roots[1].path).unwrap();
+    write(&a, "same.txt", "left");
+    write(&b, "same.txt", "right");
+    left.stage(&[Path::new("same.txt")]).unwrap();
+    assert!(right.staged_diff().unwrap().is_empty());
+    left.commit(&gitcore::CommitOptions {
+        message: "only left".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(left.push().unwrap(), gitcore::PushOutcome::Success);
+    assert_eq!(
+        std::fs::read_to_string(b.join("same.txt")).unwrap(),
+        "right"
+    );
+    git(&b, &["branch", "only-right"]);
+    let filter = gitcore::LogOptions {
+        branch: Some("only-right".into()),
+        ..Default::default()
+    };
+    let filtered = gitcore::log_roots_topology(roots, &filter).unwrap();
+    assert_eq!(filtered.commits.len(), 1);
+    assert_eq!(filtered.commits[0].repo_index, 1);
+    let entries = gitcore::log_roots(roots, &filter).unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].repo_path, b.to_string_lossy());
+    let update = right
+        .update_workspace_root(&UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(update, gitcore::SubmoduleUpdate::StashConflict { repo_path, .. } if repo_path == b)
+    );
+    assert!(left.status().unwrap().conflicted.is_empty());
+    let graph = gitcore::log_roots_topology(roots, &Default::default()).unwrap();
+    assert_eq!(graph.roots.len(), 2);
+    for root in roots {
+        assert!(graph
+            .commits
+            .iter()
+            .any(|c| c.repo_label == root.name && c.entry.message == "common"));
+    }
+    cleanup(&[&base, &remote]);
+}
+
+#[test]
+fn workspace_single_history_uses_branch_tip_when_tag_has_same_name() {
+    let dir = init_repo("workspace-single-tag");
+    write(&dir, "v1", "before");
+    commit_all(&dir, "tagged");
+    git(&dir, &["tag", "v1"]);
+    write(&dir, "v1", "after");
+    commit_all(&dir, "branch tip");
+    git(&dir, &["branch", "v1"]);
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.branches().unwrap().iter().any(|b| b.name == "v1"));
+    let log = repo
+        .log_topology(&gitcore::LogOptions {
+            branch: Some("v1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(log.commits[0].entry.message, "branch tip");
+    let undo = repo.delete_branch("v1").unwrap();
+    repo.undo(&undo).unwrap();
+    assert_eq!(
+        git_out(&dir, &["rev-parse", "refs/heads/v1"]),
+        head_sha(&dir)
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn workspace_log_matches_only_local_branches_and_keeps_healthy_roots() {
+    let a = init_repo("workspace-docs-a");
+    write(&a, "docs", "base");
+    commit_all(&a, "shared");
+    let b = clone(&a, "workspace-docs-b");
+    let roots = [
+        gitcore::RepoConfig {
+            name: "a".into(),
+            path: a.clone(),
+        },
+        gitcore::RepoConfig {
+            name: "b".into(),
+            path: b.clone(),
+        },
+    ];
+    let page = gitcore::log_roots_topology(
+        &roots,
+        &gitcore::LogOptions {
+            skip: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.anchor.as_ref(), Some(&page.commits[0].entry.full_sha));
+    assert_eq!(page.anchor_repo_path.as_deref(), a.to_str());
+    assert_eq!(page.commits[0].repo_path, b.to_string_lossy());
+
+    // 两仓都有 docs 文件,只有 b 存在同名分支。a 的同名标签也不能命中。
+    git(&b, &["branch", "docs"]);
+    let filter = gitcore::LogOptions {
+        branch: Some("docs".into()),
+        ..Default::default()
+    };
+    for with_tag in [false, true] {
+        if with_tag {
+            git(&a, &["tag", "docs"]);
+        }
+        let graph = gitcore::log_roots_topology(&roots, &filter).unwrap();
+        assert_eq!(graph.commits.len(), 1);
+        assert_eq!(graph.commits[0].repo_index, 1);
+        assert!(graph.warnings.is_empty());
+        let list = gitcore::log_roots(&roots, &filter).unwrap();
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].repo_index, 1);
+        assert_eq!(list.roots[0].index, 1);
+    }
+    cleanup(&[&a]);
+    let graph = gitcore::log_roots_topology(&roots, &Default::default()).unwrap();
+    assert_eq!(graph.roots.len(), 1);
+    assert_eq!(graph.commits[0].repo_index, 1);
+    assert_eq!(graph.warnings.len(), 1);
+    let list = gitcore::log_roots(&roots, &Default::default()).unwrap();
+    assert_eq!(list.entries[0].repo_index, 1);
+    assert_eq!(list.warnings.len(), 1);
+    cleanup(&[&b]);
+    assert!(gitcore::log_roots_topology(&roots, &Default::default()).is_err());
+}
+
+#[test]
+fn workspace_push_checks_submodule_and_rejects_a_stale_target() {
+    let parent_remote = bare_remote("workspace-parent-origin");
+    let parent = clone(&parent_remote, "workspace-parent");
+    let child_remote = bare_remote("workspace-child-origin");
+    let child = clone(&child_remote, "workspace-child");
+    write(&child, "file", "base");
+    commit_all(&child, "initial");
+    git(&child, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child_remote.to_str().unwrap(),
+            "module",
+        ],
+    );
+    commit_all(&parent, "link");
+    git(&parent, &["push", "-q", "-u", "origin", "main"]);
+    let original = git_out(&parent_remote, &["rev-parse", "HEAD"]);
+    let module = parent.join("module");
+    git(&module, &["config", "user.name", "t"]);
+    git(&module, &["config", "user.email", "t@t"]);
+    git(&module, &["checkout", "-q", "--detach"]);
+    write(&module, "file", "unpublished");
+    commit_all(&module, "local only");
+    commit_all(&parent, "updated link");
+    let repo = Repo::open(&parent).unwrap();
+    assert_eq!(
+        Repo::open(&module).unwrap().push().unwrap(),
+        gitcore::PushOutcome::NoUpstream
+    );
+    assert!(repo.push().is_err());
+    assert!(repo
+        .push_streaming(false, &mut |_| {}, &CancelToken::default())
+        .is_err());
+    assert_eq!(git_out(&parent_remote, &["rev-parse", "HEAD"]), original);
+    git(&module, &["push", "-q", "origin", "HEAD:main"]);
+    assert_eq!(repo.push().unwrap(), gitcore::PushOutcome::Success);
+
+    write(&parent, "pending.txt", "parent");
+    git(&parent, &["add", "pending.txt"]);
+    git(&parent, &["submodule", "deinit", "--", "module"]);
+    assert!(Repo::open(&module).is_err());
+    assert_eq!(
+        git_out(&parent, &["diff", "--cached", "--name-only"]),
+        "pending.txt"
+    );
+    cleanup(&[&parent, &parent_remote, &child, &child_remote]);
+}
+
+#[test]
+fn workspace_update_resumes_existing_conflict_on_the_same_root() {
+    let (a, remote, b) = setup_conflict("workspace-merge");
+    let repo = Repo::open(&b).unwrap();
+    for _ in 0..2 {
+        let outcome = repo
+            .update_workspace_root(&UpdateOptions::default())
+            .unwrap();
+        assert!(
+            matches!(outcome, gitcore::SubmoduleUpdate::Conflicted { repo_path, files, .. }
+            if repo_path == b && files == [PathBuf::from("f.txt")])
+        );
+    }
+    assert!(Repo::open(&a)
+        .unwrap()
+        .status()
+        .unwrap()
+        .conflicted
+        .is_empty());
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
+fn cancellable_workspace_and_submodule_updates_abort_when_cancelled() {
+    let dir = init_repo("cancellable-update");
+    let repo = Repo::open(&dir).unwrap();
+    let cancel = CancelToken::default();
+    cancel.cancel();
+
+    let err = repo
+        .update_workspace_root_cancellable(&UpdateOptions::default(), &cancel)
+        .unwrap_err();
+    assert!(matches!(err, gitcore::Error::Cancelled));
+    assert_eq!(err.to_string(), "操作已取消");
+
+    let err = repo
+        .update_submodule_on_branch_cancellable(
+            Path::new("sub"),
+            &UpdateOptions::default(),
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, gitcore::Error::Cancelled));
+    assert_eq!(err.to_string(), "操作已取消");
+
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn clean_repo_reports_branch_and_not_dirty() {
     let dir = init_repo("clean");
     write(&dir, "a.txt", "hello");
@@ -814,6 +1241,72 @@ fn discard_reverts_to_head_with_stash_backup() {
 }
 
 #[test]
+fn file_actions_use_literal_paths() {
+    let dir = init_repo("literal-actions");
+    let repo = Repo::open(&dir).unwrap();
+    let file = Path::new("[id].ts");
+    let option = Path::new("-a");
+    for name in ["[id].ts", "i.ts", "-a"] {
+        write(&dir, name, "base\n");
+    }
+    repo.stage(&[option]).unwrap();
+    repo.unstage(&[option]).unwrap();
+    assert!(repo.staged_diff().unwrap().is_empty());
+    commit_all(&dir, "base");
+    write(&dir, "i.ts", "other\n");
+    commit_all(&dir, "other");
+    let history = repo.file_history(file, &Default::default()).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(repo.commit_file_diff("HEAD", file).unwrap().is_none());
+
+    write(&dir, "i.ts", "unrelated\n");
+    assert!(repo.file_unstaged_diff(file).unwrap().is_none());
+    assert!(repo.file_diff_vs_head(file).unwrap().is_none());
+    write(&dir, "[id].ts", "chosen\n");
+    repo.stage(&[file]).unwrap();
+    assert_eq!(
+        git_out(&dir, &["diff", "--cached", "--name-only"]),
+        "[id].ts"
+    );
+    repo.stage(&[Path::new("i.ts")]).unwrap();
+    repo.unstage(&[file]).unwrap();
+    assert!(repo.file_staged_diff(file).unwrap().is_none());
+    assert_eq!(git_out(&dir, &["diff", "--cached", "--name-only"]), "i.ts");
+    repo.commit_paths("chosen", &["[id].ts".into()], false)
+        .unwrap();
+    assert_eq!(git_out(&dir, &["show", "HEAD:i.ts"]), "other");
+    assert_eq!(git_out(&dir, &["show", ":i.ts"]), "unrelated");
+    assert_eq!(git_out(&dir, &["show", "HEAD:[id].ts"]), "chosen");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selective_stash_and_discard_use_literal_paths() {
+    let dir = init_repo("literal-stash");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "[id].ts", "base");
+    write(&dir, "i.ts", "base");
+    commit_all(&dir, "base");
+    write(&dir, "[id].ts", "chosen");
+    write(&dir, "i.ts", "unrelated");
+    repo.stash_push(None, Some(&["[id].ts".into()])).unwrap();
+    assert_eq!(git_out(&dir, &["diff", "--name-only"]), "i.ts");
+    repo.stash_pop("stash@{0}").unwrap();
+    let undo = repo.discard(&[Path::new("[id].ts")]).unwrap().unwrap();
+    assert_eq!(git_out(&dir, &["diff", "--name-only"]), "i.ts");
+    repo.undo(&undo).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("[id].ts")).unwrap(),
+        "chosen"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("i.ts")).unwrap(),
+        "unrelated"
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn stage_hunk_stages_only_selected_change() {
     let dir = init_repo("sh");
     write(&dir, "f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
@@ -902,6 +1395,67 @@ fn stage_lines_stages_only_selected_lines() {
         .collect();
     assert_eq!(unstaged_added, vec!["c"], "工作区还剩未选的 c");
 
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn unstage_lines_keeps_adjacent_changes_in_index() {
+    let dir = init_repo("unstage-lines");
+    write(&dir, "f", "a\nb\nc\nd\n");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "f", "a\nx\ny\nd\n");
+    repo.stage_all().unwrap();
+    let file = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(file, &file.hunks[0], &[1, 3]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":f"]), "a\nb\ny\nd");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f")).unwrap(),
+        "a\nx\ny\nd\n"
+    );
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selected_lines_handle_created_and_deleted_files() {
+    let dir = init_repo("partial-new-delete");
+    write(&dir, "deleted file", "a\nb\nc\n");
+    commit_all(&dir, "base");
+    std::fs::remove_file(dir.join("deleted file")).unwrap();
+    write(&dir, "new file", "a\nb\nc\n");
+    let repo = Repo::open(&dir).unwrap();
+    repo.stage(&[Path::new("new file")]).unwrap();
+    let new = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(new, &new.hunks[0], &[1]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":new file"]), "a\nc");
+    let deleted = repo
+        .file_unstaged_diff(Path::new("deleted file"))
+        .unwrap()
+        .unwrap();
+    repo.stage_lines(&deleted, &deleted.hunks[0], &[1]).unwrap();
+    assert_eq!(git_out(&dir, &["show", ":deleted file"]), "a\nc");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn selected_lines_preserve_missing_trailing_newline() {
+    let dir = init_repo("partial-no-newline");
+    write(&dir, "f", "a\nb\nc");
+    commit_all(&dir, "base");
+    write(&dir, "f", "A\nb\nC");
+    let repo = Repo::open(&dir).unwrap();
+    let file = &repo.unstaged_diff().unwrap()[0];
+    repo.stage_lines(file, &file.hunks[0], &[3, 4]).unwrap();
+    let index = || repo.cat_file_at_rev("", Path::new("f")).unwrap();
+    assert_eq!(index(), "a\nb\nC");
+    // 单独保留旧末行或只选新增行时，需要在两个版本之间补一个换行。
+    repo.unstage_all().unwrap();
+    repo.stage_lines(file, &file.hunks[0], &[4]).unwrap();
+    assert_eq!(index(), "a\nb\nc\nC");
+    repo.stage_all().unwrap();
+    let staged = &repo.staged_diff().unwrap()[0];
+    repo.unstage_lines(staged, &staged.hunks[0], &[3]).unwrap();
+    assert_eq!(index(), "A\nb\nc\nC");
     cleanup(&[&dir]);
 }
 
@@ -1149,6 +1703,44 @@ fn push_without_upstream_returns_no_upstream() {
 }
 
 #[test]
+fn update_restores_partial_staging_and_honors_cancellation_after_fetch() {
+    let (a, remote, b) = setup_divergent_no_conflict("partial-update");
+    let repo = Repo::open(&b).unwrap();
+    let head = git_out(&b, &["rev-parse", "HEAD"]);
+    write(&b, "f.txt", "staged");
+    git(&b, &["add", "f.txt"]);
+    write(&b, "f.txt", "working");
+    let check_local = || {
+        assert_eq!(git_out(&b, &["show", ":f.txt"]), "staged");
+        assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "working");
+        assert!(repo.stashes().unwrap().is_empty());
+    };
+    let opts = UpdateOptions::default();
+    for phase in ["正在分析提交", "正在暂存工作区改动", "正在整合"] {
+        let cancel = CancelToken::default();
+        let result = repo.execute_update_streaming(
+            &opts,
+            &mut |progress| {
+                if progress.phase == phase {
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(gitcore::Error::Cancelled)),
+            "{phase}: {result:?}"
+        );
+        assert_eq!(git_out(&b, &["rev-parse", "HEAD"]), head);
+        check_local();
+    }
+    repo.execute_update(&opts, &CancelToken::default()).unwrap();
+    assert_ne!(git_out(&b, &["rev-parse", "HEAD"]), head);
+    check_local();
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
 fn push_non_fast_forward_rejected() {
     let remote = bare_remote("pnff");
     let a = clone(&remote, "pnff-a");
@@ -1176,6 +1768,31 @@ fn push_non_fast_forward_rejected() {
         gitcore::PushOutcome::NonFastForward,
         "远端领先时 push 应被拒"
     );
+    let cancel = CancelToken::default();
+    assert_eq!(
+        repo.push_streaming(true, &mut |_| {}, &cancel).unwrap(),
+        gitcore::PushOutcome::NonFastForward
+    );
+    // 远端名称中的 rejected 不能触发自动整合。
+    git(
+        &b,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "./rejected-offline.git",
+        ],
+    );
+    for result in [
+        repo.push(),
+        repo.push_streaming(false, &mut |_| {}, &cancel),
+    ] {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("rejected-offline.git"));
+    }
 
     cleanup(&[&remote, &a, &b]);
 }
@@ -1376,6 +1993,98 @@ fn head_branch(dir: &PathBuf) -> String {
 }
 
 #[test]
+fn stale_checkout_targets_cannot_restore_worktree_files() {
+    let dir = init_repo("stale-checkout");
+    write(&dir, "gone", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "gone", "staged");
+    repo.stage_all().unwrap();
+    write(&dir, "gone", "work in progress");
+    assert!(repo.switch_branch("gone").is_err());
+    assert!(repo.switch_branch_autostash("gone").is_err());
+    assert!(repo.checkout_commit("gone").is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("gone")).unwrap(),
+        "work in progress"
+    );
+    assert_eq!(git_out(&dir, &["show", ":gone"]), "staged");
+    assert_eq!(head_branch(&dir), "main");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn create_and_switch_is_atomic_when_blocked() {
+    let dir = init_repo("switch-atomic");
+    let repo = Repo::open(&dir).unwrap();
+    repo.create_and_switch_branch("work", None).unwrap();
+    assert_eq!(head_branch(&dir), "work");
+    write(&dir, "f", "old");
+    commit_all(&dir, "old");
+    git(&dir, &["branch", "start"]);
+    write(&dir, "f", "new");
+    commit_all(&dir, "new");
+    git(&dir, &["tag", "start"]);
+    write(&dir, "f", "dirty");
+    let create = || repo.create_and_switch_branch("topic", Some("refs/heads/start"));
+    assert!(create().is_err());
+    assert_eq!(head_branch(&dir), "work");
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "dirty");
+    assert!(!repo.branches().unwrap().iter().any(|b| b.name == "topic"));
+    write(&dir, "f", "new");
+    create().unwrap();
+    assert_eq!(head_branch(&dir), "topic");
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "old");
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn branch_and_tag_lists_preserve_ambiguous_names_and_tracking_counts() {
+    let dir = init_repo("ambiguous-refs");
+    write(&dir, "release", "old");
+    commit_all(&dir, "base");
+    git(&dir, &["tag", "release"]);
+    git(&dir, &["tag", "origin/topic"]);
+    git(&dir, &["branch", "--track", "release", "main"]);
+    write(&dir, "release", "new");
+    commit_all(&dir, "next");
+    git(&dir, &["remote", "add", "origin", "."]);
+    git(&dir, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(&dir, &["branch", "origin/topic"]);
+    let repo = Repo::open(&dir).unwrap();
+    let branches = repo.branches().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .find(|b| b.name == "release")
+            .unwrap()
+            .behind,
+        1
+    );
+    assert!(repo.tags().unwrap().iter().any(|t| t.name == "release"));
+    assert_eq!(repo.remote_branches().unwrap()[0].name, "origin/topic");
+    repo.checkout_remote("origin/topic").unwrap();
+    assert_eq!(head_branch(&dir), "topic");
+    assert_eq!(git_out(&dir, &["log", "-1", "--format=%s"]), "next");
+    repo.delete_tag("release").unwrap();
+    assert!(repo.branches().unwrap().iter().any(|b| b.name == "release"));
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn branch_and_tag_names_are_not_options() {
+    let dir = init_repo("ref-names");
+    write(&dir, "f", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.create_branch("--list", None).is_err());
+    assert!(repo.create_tag("--list", None, None).is_err());
+    assert!(repo.tags().unwrap().is_empty());
+    assert_eq!(repo.branches().unwrap().len(), 1);
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn smart_switch_clean_worktree_switches() {
     let dir = init_repo("sc-clean");
     write(&dir, "a.txt", "base");
@@ -1496,6 +2205,29 @@ fn smart_switch_dirty_conflicting_reports_stash_conflict() {
 }
 
 #[test]
+fn stash_actions_reject_shifted_entries() {
+    let dir = init_repo("stash-shift");
+    write(&dir, "f", "base");
+    commit_all(&dir, "init");
+    let repo = Repo::open(&dir).unwrap();
+    write(&dir, "f", "first");
+    repo.stash_push(Some("wip"), None).unwrap();
+    let entry = &repo.stashes().unwrap()[0];
+    write(&dir, "f", "second");
+    repo.stash_push(Some("wip"), None).unwrap();
+    let oid = Some(entry.oid.as_str());
+    assert!(repo.stash_apply_checked(&entry.reff, oid).is_err());
+    assert!(repo.stash_pop_checked(&entry.reff, oid).is_err());
+    assert!(repo.stash_drop_checked(&entry.reff, oid).is_err());
+    assert!(!repo.status().unwrap().dirty);
+    assert_eq!(repo.stashes().unwrap().len(), 2);
+    repo.stash_pop_checked("stash@{1}", oid).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "first");
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn stash_push_list_apply_drop_roundtrip() {
     let dir = init_repo("stash-rt");
     write(&dir, "a.txt", "base");
@@ -1574,6 +2306,25 @@ fn reset_mixed_keeps_worktree_hard_discards() {
     );
     assert!(!repo.status().unwrap().dirty, "hard 后工作区干净");
 
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn tag_delete_rejects_replaced_annotation_on_same_commit() {
+    let dir = init_repo("tag-replaced");
+    write(&dir, "f", "base");
+    commit_all(&dir, "base");
+    let repo = Repo::open(&dir).unwrap();
+    repo.create_tag("release", None, Some("old")).unwrap();
+    let old = &repo.tags().unwrap()[0];
+    git(&dir, &["tag", "-f", "-a", "-m", "new", "release"]);
+    assert!(repo.delete_tag_checked(&old.name, &old.oid).is_err());
+    let current = &repo.tags().unwrap()[0];
+    assert_eq!(current.target, old.target);
+    assert_eq!(current.message, "new");
+    repo.delete_tag_checked(&current.name, &current.oid)
+        .unwrap();
+    assert!(repo.tags().unwrap().is_empty());
     cleanup(&[&dir]);
 }
 
@@ -2137,6 +2888,8 @@ fn delete_remote_branch_removes_remote_ref() {
     let remote = bare_remote("delrmt-remote");
     git(&a, &["remote", "add", "origin", remote.to_str().unwrap()]);
     git(&a, &["push", "-q", "origin", "main", "topic"]);
+    git(&a, &["tag", "topic"]);
+    git(&a, &["push", "-q", "origin", "refs/tags/topic"]);
 
     // 删除前:远程应有 topic。
     let before = String::from_utf8(
@@ -2155,6 +2908,10 @@ fn delete_remote_branch_removes_remote_ref() {
         .unwrap()
         .delete_remote_branch("origin", "topic")
         .unwrap();
+    assert!(
+        git_out(&a, &["ls-remote", "--tags", "origin", "refs/tags/topic"])
+            .contains("refs/tags/topic")
+    );
 
     // 删除后:远程应无 topic。
     let after = String::from_utf8(
@@ -2221,7 +2978,40 @@ fn setup_conflict_kinds(tag: &str) -> PathBuf {
     a
 }
 
-// 回归:经公开整合入口(merge_branch,内部会跑 auto_resolve_rerere)产生冲突后,
+#[test]
+fn rerere_keeps_short_custom_markers_unmerged() {
+    let dir = init_repo("short-markers");
+    let file = "[id] 中文.txt";
+    write(&dir, ".gitattributes", "*.txt conflict-marker-size=5\n");
+    write(&dir, file, "base");
+    commit_all(&dir, "base");
+    git(&dir, &["checkout", "-qb", "feature"]);
+    write(&dir, file, "incoming");
+    commit_all(&dir, "incoming");
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, file, "local");
+    commit_all(&dir, "local");
+
+    let repo = Repo::open(&dir).unwrap();
+    let result = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(result, UpdateOutcome::Conflicted { .. }),
+        "{result:?}"
+    );
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), [Path::new(file)]);
+    assert!(std::fs::read_to_string(dir.join(file))
+        .unwrap()
+        .starts_with("<<<<< "));
+    repo.resolve_take_side(Path::new(file), Side::Theirs)
+        .unwrap();
+    repo.continue_update(None, false).unwrap();
+    assert_eq!(std::fs::read(dir.join(file)).unwrap(), b"incoming");
+    cleanup(&[&dir]);
+}
+
+// 回归:经公开整合入口 merge_branch 产生冲突后,
 // modify/delete、delete/modify、二进制这些"无 <<<<<<< 标记"的冲突不得被自动吞掉。
 #[test]
 fn auto_resolve_does_not_swallow_non_content_conflicts() {
@@ -2281,6 +3071,39 @@ fn conflicted_files_keeps_non_ascii_paths() {
 }
 
 #[test]
+fn conflict_actions_only_affect_the_literal_path() {
+    let dir = init_repo("literal-path");
+    let target = Path::new("[id].ts");
+    let sibling = Path::new("i.ts");
+    let commit_both = |contents: &str| {
+        for name in [target, sibling] {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+        commit_all(&dir, contents);
+    };
+    commit_both("base");
+    git(&dir, &["checkout", "-qb", "feature"]);
+    commit_both("theirs");
+    git(&dir, &["checkout", "-q", "main"]);
+    commit_both("ours");
+    assert!(!git_try(&dir, &["merge", "feature"]));
+    let repo = Repo::open(&dir).unwrap();
+    let untouched = std::fs::read(dir.join(sibling)).unwrap();
+    repo.resolve_take_side(target, Side::Theirs).unwrap();
+    assert_eq!(std::fs::read(dir.join(sibling)).unwrap(), untouched);
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![sibling]);
+    repo.unresolve_file(target).unwrap();
+    repo.resolve_file(target, "manual").unwrap();
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![sibling]);
+    repo.resolve_take_side(sibling, Side::Ours).unwrap();
+    repo.unresolve_file(target).unwrap();
+    assert_eq!(gitcore::conflicted_files(&repo).unwrap(), vec![target]);
+    repo.resolve_remove(target).unwrap();
+    assert_eq!(std::fs::read(dir.join(sibling)).unwrap(), b"ours");
+    cleanup(&[&dir]);
+}
+
+#[test]
 fn classify_conflicts_detects_all_kinds() {
     let a = setup_conflict_kinds("ck");
     let repo = Repo::open(&a).unwrap();
@@ -2319,6 +3142,14 @@ fn resolve_keep_and_remove_resolve_modify_delete() {
     let conflicted = repo.status().unwrap().conflicted;
     assert!(!conflicted.contains(&PathBuf::from("moddel.txt")));
     assert!(!conflicted.contains(&PathBuf::from("delmod.txt")));
+
+    // 外部已解决后，旧窗口的保留或删除不得暂存新改动、删除新文件。
+    write(&a, "moddel.txt", "new edit");
+    write(&a, "delmod.txt", "new file");
+    assert!(repo.resolve_keep(Path::new("moddel.txt")).is_err());
+    assert!(repo.resolve_remove(Path::new("delmod.txt")).is_err());
+    assert_ne!(git_out(&a, &["show", ":moddel.txt"]), "new edit");
+    assert_eq!(std::fs::read(a.join("delmod.txt")).unwrap(), b"new file");
 
     cleanup(&[&a]);
 }
@@ -2362,6 +3193,22 @@ fn resolve_take_side_picks_binary_version() {
         .contains(&PathBuf::from("bin.dat")));
 
     cleanup(&[&a]);
+}
+
+#[test]
+fn unresolve_without_undo_record_preserves_edits() {
+    let dir = setup_conflict_kinds("missing-undo");
+    let repo = Repo::open(&dir).unwrap();
+    let file = Path::new("both.txt");
+    repo.resolve_take_side(file, Side::Ours).unwrap();
+    git(&dir, &["update-index", "--clear-resolve-undo"]);
+    write(&dir, "both.txt", "edited after resolution");
+    assert!(repo.unresolve_file(file).is_err());
+    assert_eq!(
+        std::fs::read(dir.join(file)).unwrap(),
+        b"edited after resolution"
+    );
+    cleanup(&[&dir]);
 }
 
 // 撤销已解决:内容冲突 / add-add / 二进制都能重新回到冲突态,
@@ -2456,6 +3303,29 @@ fn setup_stash_restore_conflict(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+fn stash_restore_conflict_preserves_unrestored_index() {
+    let (a, remote, b) = setup_stash_restore_conflict("staged-conflict");
+    git(&b, &["add", "f.txt"]);
+    write(&b, "f.txt", "1\nWORKING\n3\n");
+    let repo = Repo::open(&b).unwrap();
+    let outcome = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        UpdateOutcome::StashRestoreConflict { .. }
+    ));
+    let state = repo.conflict_state().unwrap();
+    assert!(state.restore_warning.is_some());
+    repo.resolve_take_side(Path::new("f.txt"), Side::Theirs)
+        .unwrap();
+    repo.finish_stash_restore(state.autostash).unwrap();
+    assert_eq!(git_out(&b, &["show", "stash^2:f.txt"]), "1\nLOCAL\n3");
+    assert_eq!(git_out(&b, &["show", ":f.txt"]), "1\nWORKING\n3");
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
 fn stash_restore_conflict_finish_drops_stash() {
     let (a, remote, b) = setup_stash_restore_conflict("src");
     let repo = Repo::open(&b).unwrap();
@@ -2473,15 +3343,39 @@ fn stash_restore_conflict_finish_drops_stash() {
     let cs = repo.conflict_state().unwrap();
     assert_eq!(cs.kind, IntegrationKind::None);
     assert!(!cs.files.is_empty());
+    assert!(cs.autostash.is_some());
+    assert!(cs.restore_warning.is_none());
+    let linked = unique_dir("restore-linked");
+    git(
+        &b,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let other = Repo::open(&linked).unwrap();
+    assert!(other.conflict_state().unwrap().autostash.is_none());
+    other.finish_stash_restore(cs.autostash.clone()).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+    cleanup(&[&linked]);
 
     // 解决(保留本地)→ finish 丢弃 autostash,改动留在工作区。
     repo.resolve_file(Path::new("f.txt"), "1\nLOCAL\n3\n")
         .unwrap();
-    repo.finish_stash_restore(cs.autostash).unwrap();
-    assert!(
-        repo.stashes().unwrap().is_empty(),
-        "finish 后 autostash 应被丢弃"
-    );
+    let reopened = Repo::open(&b).unwrap();
+    assert!(reopened.conflict_state().unwrap().autostash.is_some());
+    // 另一条 stash 把本次记录挤到 stash@{1}，仍应只清理已经贴回的那条。
+    let sha = git_out(&b, &["stash", "create"]);
+    git(&b, &["stash", "store", "-m", "other", &sha]);
+    assert_eq!(repo.stashes().unwrap().len(), 2);
+    reopened.finish_stash_restore(cs.autostash.clone()).unwrap();
+    reopened.finish_stash_restore(cs.autostash).unwrap();
+    assert!(reopened.conflict_state().unwrap().autostash.is_none());
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+    assert_eq!(repo.stashes().unwrap()[0].message, "other");
     assert_eq!(
         std::fs::read_to_string(b.join("f.txt")).unwrap(),
         "1\nLOCAL\n3\n"
@@ -2503,6 +3397,7 @@ fn stash_restore_conflict_abort_keeps_stash() {
         other => panic!("应当 stash 还原冲突,实际 {other:?}"),
     };
 
+    let before_abort = repo.conflict_state().unwrap().autostash;
     repo.abort_stash_restore().unwrap();
     let st = repo.status().unwrap();
     assert!(st.conflicted.is_empty(), "abort 后应无冲突");
@@ -2515,8 +3410,78 @@ fn stash_restore_conflict_abort_keeps_stash() {
         !repo.stashes().unwrap().is_empty(),
         "abort 应保留 stash(原始改动可重试)"
     );
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    write(&b, "f.txt", "new edit\n");
+    assert!(repo.abort_stash_restore().is_err());
+    assert_eq!(std::fs::read(b.join("f.txt")).unwrap(), b"new edit\n");
+    repo.finish_stash_restore(before_abort).unwrap();
+    repo.finish_stash_restore(None).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
 
     cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
+fn failed_branch_integration_restores_dirty_files() {
+    let dir = init_repo("failed-branch");
+    write(&dir, "tracked", "base");
+    commit_all(&dir, "base");
+    write(&dir, "tracked", "local");
+    write(&dir, "untracked", "new");
+    let repo = Repo::open(&dir).unwrap();
+    let opts = UpdateOptions::default();
+    assert!(repo.merge_branch("no-such-branch", &opts).is_err());
+    assert!(repo.rebase_branch("no-such-branch", &opts).is_err());
+    assert_eq!(std::fs::read(dir.join("tracked")).unwrap(), b"local");
+    assert_eq!(std::fs::read(dir.join("untracked")).unwrap(), b"new");
+    assert!(repo.stashes().unwrap().is_empty());
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn stash_restore_untracked_collision_preserves_backup() {
+    for text_conflict in [false, true] {
+        let dir = init_repo("stash-collision");
+        write(&dir, "f.txt", "base\n");
+        commit_all(&dir, "base");
+        git(&dir, &["checkout", "-qb", "feature"]);
+        write(&dir, "f.txt", "target\n");
+        write(&dir, "new.txt", "tracked\n");
+        commit_all(&dir, "target");
+        git(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "new.txt", "untracked\n");
+        if text_conflict {
+            write(&dir, "f.txt", "local\n");
+        }
+        let repo = Repo::open(&dir).unwrap();
+        let result = repo.merge_branch("feature", &UpdateOptions::default());
+        if text_conflict {
+            assert!(matches!(
+                result,
+                Ok(UpdateOutcome::StashRestoreConflict { .. })
+            ));
+            assert_eq!(git_out(&dir, &["show", ":3:f.txt"]), "local");
+            repo.resolve_take_side(Path::new("f.txt"), Side::Theirs)
+                .unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("new.txt"));
+            assert!(repo.stash_pop("stash@{0}").is_err());
+        }
+        let reopened = Repo::open(&dir).unwrap();
+        let state = reopened.conflict_state().unwrap();
+        assert_eq!(state.autostash.is_some(), text_conflict);
+        if text_conflict {
+            assert!(state.restore_warning.unwrap().contains("new.txt"));
+        }
+        reopened
+            .finish_stash_restore(state.autostash.clone())
+            .unwrap();
+        reopened.finish_stash_restore(state.autostash).unwrap();
+        assert!(reopened.conflict_state().unwrap().autostash.is_none());
+        assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"tracked\n");
+        assert_eq!(git_out(&dir, &["show", "stash@{0}^3:new.txt"]), "untracked");
+        cleanup(&[&dir]);
+    }
 }
 
 #[test]
@@ -2904,4 +3869,876 @@ fn merged_topology_incremental_windows_stable() {
     );
 
     cleanup(&[&main, &sub]);
+}
+
+#[test]
+fn load_workspace_expands_single_and_multi_root_trees() {
+    let base = unique_dir("load-workspace");
+    let dep = init_repo("load-ws-dep");
+    let module = init_repo("load-ws-module");
+    write(&dep, "d.txt", "v1");
+    commit_all(&dep, "dep init");
+    let add_submodule = |parent: &PathBuf, source: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                path,
+            ],
+        );
+        commit_all(parent, "add sub");
+    };
+    add_submodule(&module, &dep, "nested-dep");
+    let app = base.join("app");
+    let docs = base.join("docs");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["config", "user.email", "t@t"]);
+    git(&app, &["config", "user.name", "t"]);
+    add_submodule(&app, &module, "libs/mod");
+    git(&docs, &["init", "-q", "-b", "main"]);
+    git(&docs, &["config", "user.email", "t@t"]);
+    git(&docs, &["config", "user.name", "t"]);
+    write(&docs, "README.md", "hi");
+    commit_all(&docs, "docs init");
+
+    // 1) 单仓展开: 未初始化嵌套子模块保留顺序与状态
+    let single = gitcore::load_workspace(&app).unwrap();
+    assert!(!single.is_workspace());
+    assert_eq!(single.repos.len(), 3);
+    assert!(single.repos[0].is_main);
+    assert_eq!(single.repos[0].depth, 0);
+    assert!(single.repos[0].is_initialized());
+    assert_eq!(single.repos[1].label, "libs/mod");
+    assert!(!single.repos[1].is_main);
+    assert_eq!(single.repos[1].depth, 1);
+    assert_eq!(
+        single.repos[1]
+            .parent_path
+            .as_deref()
+            .map(|p| p.canonicalize().unwrap()),
+        Some(app.canonicalize().unwrap())
+    );
+    assert_eq!(
+        single.repos[1].sub_rel_path.as_deref(),
+        Some(Path::new("libs/mod"))
+    );
+    assert!(single.repos[1].is_initialized());
+    assert_eq!(single.repos[2].label, "libs/mod/nested-dep");
+    assert_eq!(single.repos[2].depth, 2);
+    assert!(!single.repos[2].is_initialized());
+    assert!(single.repos[2].is_available());
+
+    // 初始化嵌套子模块后再次展开: 全部已初始化
+    git(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    let single_inited = gitcore::load_workspace(&app).unwrap();
+    assert!(single_inited.repos.iter().all(|r| r.is_initialized()));
+
+    // 2) 多仓展开: 按根仓顺序 DFS 展开, 所有节点 is_main == false
+    let multi = gitcore::load_workspace(&base).unwrap();
+    assert!(multi.is_workspace());
+    let labels: Vec<&str> = multi.repos.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["app", "app/libs/mod", "app/libs/mod/nested-dep", "docs"]
+    );
+    assert!(multi.repos.iter().all(|r| !r.is_main));
+    let depths: Vec<usize> = multi.repos.iter().map(|r| r.depth).collect();
+    assert_eq!(depths, vec![0, 1, 2, 0]);
+
+    cleanup(&[&base, &dep, &module]);
+}
+
+// ── 冲突面板压测回归测试 ──
+
+#[test]
+fn single_sided_binary_conflict_classified_as_binary_and_not_swallowed() {
+    let a = init_repo("single-bin");
+    write(&a, "f.bin", "base text\n");
+    commit_all(&a, "base");
+
+    git(&a, &["checkout", "-qb", "feature"]);
+    std::fs::write(a.join("f.bin"), b"theirs\0binary\n").unwrap();
+    commit_all(&a, "theirs-bin");
+
+    git(&a, &["checkout", "-q", "main"]);
+    write(&a, "f.bin", "ours text\n");
+    commit_all(&a, "ours-text");
+
+    let repo = Repo::open(&a).unwrap();
+    let outcome = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, UpdateOutcome::Conflicted { .. }),
+        "单侧二进制冲突不应被静默吞并,实际 {outcome:?}"
+    );
+    let cs = repo.conflict_state().unwrap();
+    assert_eq!(cs.files.len(), 1);
+    assert_eq!(cs.files[0].kind, ConflictKind::Binary);
+
+    repo.resolve_take_side(Path::new("f.bin"), Side::Theirs)
+        .unwrap();
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    assert_eq!(std::fs::read(a.join("f.bin")).unwrap(), b"theirs\0binary\n");
+    cleanup(&[&a]);
+}
+
+#[test]
+fn non_utf8_conflict_classified_as_binary_and_preserves_bytes() {
+    let a = init_repo("non-utf8");
+    let gbk_base: &[u8] = b"\xd6\xd0\xce\xc4 base\n";
+    let gbk_ours: &[u8] = b"\xd6\xd0\xce\xc4 ours\n";
+    let gbk_theirs: &[u8] = b"\xd6\xd0\xce\xc4 theirs\n";
+    std::fs::write(a.join("enc.txt"), gbk_base).unwrap();
+    commit_all(&a, "base");
+
+    git(&a, &["checkout", "-qb", "feature"]);
+    std::fs::write(a.join("enc.txt"), gbk_theirs).unwrap();
+    commit_all(&a, "theirs");
+
+    git(&a, &["checkout", "-q", "main"]);
+    std::fs::write(a.join("enc.txt"), gbk_ours).unwrap();
+    commit_all(&a, "ours");
+
+    let repo = Repo::open(&a).unwrap();
+    let outcome = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, UpdateOutcome::Conflicted { .. }),
+        "GBK 冲突不应报 UTF-8 错误中断,实际 {outcome:?}"
+    );
+    let cs = repo.conflict_state().unwrap();
+    assert_eq!(cs.files[0].kind, ConflictKind::Binary);
+    assert!(
+        repo.merge_file_regions(Path::new("enc.txt")).is_err(),
+        "非 UTF-8 不应走 lossy 三栏"
+    );
+
+    repo.resolve_take_side(Path::new("enc.txt"), Side::Theirs)
+        .unwrap();
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    assert_eq!(std::fs::read(a.join("enc.txt")).unwrap(), gbk_theirs);
+    cleanup(&[&a]);
+}
+
+#[test]
+fn submodule_pointer_conflict_classified_and_resolvable_via_take_side() {
+    let sub_src = init_repo("sub-ptr-src");
+    write(&sub_src, "s.txt", "v1\n");
+    commit_all(&sub_src, "s1");
+
+    let main = init_repo("sub-ptr-main");
+    let sub_url = sub_src.to_string_lossy().to_string();
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_url,
+            "sub",
+        ],
+    );
+    git(&main.join("sub"), &["config", "user.email", "t@t"]);
+    git(&main.join("sub"), &["config", "user.name", "t"]);
+    commit_all(&main, "add-sub");
+
+    git(&main, &["checkout", "-qb", "feature"]);
+    write(&main.join("sub"), "s.txt", "v2-theirs\n");
+    commit_all(&main.join("sub"), "s2-theirs");
+    git(&main, &["add", "sub"]);
+    git(&main, &["commit", "-qm", "sub-theirs"]);
+
+    git(&main, &["checkout", "-q", "main"]);
+    git(&main.join("sub"), &["checkout", "-q", "HEAD~1"]);
+    write(&main.join("sub"), "s.txt", "v2-ours\n");
+    commit_all(&main.join("sub"), "s2-ours");
+    git(&main, &["add", "sub"]);
+    git(&main, &["commit", "-qm", "sub-ours"]);
+
+    let repo = Repo::open(&main).unwrap();
+    let outcome = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, UpdateOutcome::Conflicted { .. }),
+        "子模块指针冲突应返回 Conflicted 而非 EISDIR,实际 {outcome:?}"
+    );
+    let cs = repo.conflict_state().unwrap();
+    let sub = Path::new("sub");
+    let sub_cf = cs.files.iter().find(|f| f.path == sub).unwrap();
+    assert_eq!(sub_cf.kind, ConflictKind::Submodule);
+    assert!(repo.merge_file_regions(sub).is_err());
+
+    let ours = git_out(&main, &["rev-parse", ":2:sub"]);
+    let theirs = git_out(&main, &["rev-parse", ":3:sub"]);
+    assert_ne!(ours, theirs);
+    repo.resolve_take_side(sub, Side::Theirs).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":sub"]), theirs);
+    assert_eq!(git_out(&main.join(sub), &["rev-parse", "HEAD"]), ours);
+    repo.unresolve_file(sub).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":2:sub"]), ours);
+    assert_eq!(git_out(&main, &["rev-parse", ":3:sub"]), theirs);
+    repo.resolve_take_side(sub, Side::Ours).unwrap();
+    assert_eq!(git_out(&main, &["rev-parse", ":sub"]), ours);
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    cleanup(&[&main, &sub_src]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_conflict_broken_and_valid_not_swallowed() {
+    use std::os::unix::fs::symlink;
+
+    for (tag, create_target) in [("sym-broken", false), ("sym-valid", true)] {
+        let a = init_repo(tag);
+        if create_target {
+            write(&a, "t1.txt", "target1\n");
+            write(&a, "t2.txt", "target2\n");
+        }
+        symlink("base-target", a.join("link")).unwrap();
+        git(&a, &["add", "-A"]);
+        git(&a, &["commit", "-qm", "base"]);
+
+        git(&a, &["checkout", "-qb", "feature"]);
+        std::fs::remove_file(a.join("link")).unwrap();
+        symlink(
+            if create_target { "t2.txt" } else { "missing2" },
+            a.join("link"),
+        )
+        .unwrap();
+        git(&a, &["add", "-A"]);
+        git(&a, &["commit", "-qm", "theirs"]);
+
+        git(&a, &["checkout", "-q", "main"]);
+        std::fs::remove_file(a.join("link")).unwrap();
+        symlink(
+            if create_target { "t1.txt" } else { "missing1" },
+            a.join("link"),
+        )
+        .unwrap();
+        git(&a, &["add", "-A"]);
+        git(&a, &["commit", "-qm", "ours"]);
+
+        let repo = Repo::open(&a).unwrap();
+        let outcome = repo
+            .merge_branch("feature", &UpdateOptions::default())
+            .unwrap();
+        assert!(
+            matches!(outcome, UpdateOutcome::Conflicted { .. }),
+            "{tag}: symlink 冲突不应报错或静默吞并,实际 {outcome:?}"
+        );
+        let cs = repo.conflict_state().unwrap();
+        assert_eq!(cs.files[0].kind, ConflictKind::Symlink);
+        assert!(repo.read_conflict(Path::new("link")).is_err());
+
+        repo.resolve_take_side(Path::new("link"), Side::Theirs)
+            .unwrap();
+        repo.unresolve_file(Path::new("link")).unwrap();
+        let link = std::fs::read_link(a.join("link")).unwrap();
+        assert_eq!(
+            link,
+            Path::new(if create_target { "t2.txt" } else { "missing2" })
+        );
+        repo.resolve_take_side(Path::new("link"), Side::Ours)
+            .unwrap();
+        assert!(matches!(
+            repo.continue_update(None, false).unwrap(),
+            UpdateOutcome::Resolved
+        ));
+        cleanup(&[&a]);
+    }
+}
+
+#[test]
+fn rename_rename_and_df_conflicts_classified_and_resolvable() {
+    let a = init_repo("rr-df");
+    write(&a, "orig.txt", "line1\nline2\n");
+    commit_all(&a, "base");
+
+    git(&a, &["checkout", "-qb", "feature"]);
+    git(&a, &["mv", "orig.txt", "b.txt"]);
+    commit_all(&a, "rename-b");
+
+    git(&a, &["checkout", "-q", "main"]);
+    git(&a, &["mv", "orig.txt", "a.txt"]);
+    commit_all(&a, "rename-a");
+
+    let repo = Repo::open(&a).unwrap();
+    let outcome = repo
+        .merge_branch("feature", &UpdateOptions::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, UpdateOutcome::Conflicted { .. }),
+        "rename/rename 应返回 Conflicted 而非 ENOENT,实际 {outcome:?}"
+    );
+    let cs = repo.conflict_state().unwrap();
+    let kind_of = |p: &str| {
+        cs.files
+            .iter()
+            .find(|f| f.path == Path::new(p))
+            .map(|f| f.kind)
+    };
+    assert_eq!(kind_of("a.txt"), Some(ConflictKind::AddedByUs));
+    assert_eq!(kind_of("b.txt"), Some(ConflictKind::AddedByThem));
+    assert_eq!(kind_of("orig.txt"), Some(ConflictKind::BothDeleted));
+
+    repo.resolve_keep(Path::new("a.txt")).unwrap();
+    repo.resolve_remove(Path::new("b.txt")).unwrap();
+    repo.resolve_remove(Path::new("orig.txt")).unwrap();
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    cleanup(&[&a]);
+}
+
+#[test]
+fn concurrent_resolve_and_unresolve_do_not_fail_with_index_lock() {
+    let a = init_repo("conc-lock");
+    write(&a, "f0.txt", "a\nb\nc\n");
+    write(&a, "f1.txt", "x\ny\nz\n");
+    commit_all(&a, "base");
+
+    git(&a, &["checkout", "-qb", "feature"]);
+    write(&a, "f0.txt", "a\nT0\nc\n");
+    write(&a, "f1.txt", "x\nT1\nz\n");
+    commit_all(&a, "theirs");
+
+    git(&a, &["checkout", "-q", "main"]);
+    write(&a, "f0.txt", "a\nO0\nc\n");
+    write(&a, "f1.txt", "x\nO1\nz\n");
+    commit_all(&a, "ours");
+
+    assert!(!git_try(&a, &["merge", "feature"]));
+
+    for _ in 0..20 {
+        let r0 = Repo::open(&a).unwrap();
+        let r1 = Repo::open(&a).unwrap();
+        let t0 = std::thread::spawn(move || r0.resolve_take_side(Path::new("f0.txt"), Side::Ours));
+        let t1 =
+            std::thread::spawn(move || r1.resolve_take_side(Path::new("f1.txt"), Side::Theirs));
+        t0.join()
+            .unwrap()
+            .expect("并发 resolve f0 不应撞 index.lock");
+        t1.join()
+            .unwrap()
+            .expect("并发 resolve f1 不应撞 index.lock");
+
+        let r2 = Repo::open(&a).unwrap();
+        r2.unresolve_file(Path::new("f0.txt")).unwrap();
+        r2.unresolve_file(Path::new("f1.txt")).unwrap();
+    }
+
+    // 并发 unresolve 与 continue_update:continue 要么在 unresolve 前完成,要么安全返回 Conflicted。
+    let repo = Repo::open(&a).unwrap();
+    repo.resolve_take_side(Path::new("f0.txt"), Side::Ours)
+        .unwrap();
+    repo.resolve_take_side(Path::new("f1.txt"), Side::Theirs)
+        .unwrap();
+    let ru = Repo::open(&a).unwrap();
+    let rc = Repo::open(&a).unwrap();
+    let tu = std::thread::spawn(move || ru.unresolve_file(Path::new("f0.txt")));
+    let tc = std::thread::spawn(move || rc.continue_update(None, false));
+    tu.join().unwrap().unwrap();
+    let cont_res = tc.join().unwrap().unwrap();
+    assert!(matches!(
+        cont_res,
+        UpdateOutcome::Conflicted { .. } | UpdateOutcome::Resolved
+    ));
+    cleanup(&[&a]);
+}
+
+#[test]
+fn cherry_pick_and_revert_empty_resolution_continue_succeeds() {
+    // CherryPick:解决为与 HEAD 相同 -> continue 自动 --skip 完成。
+    let a = init_repo("cp-empty");
+    write(&a, "f.txt", "base\n");
+    commit_all(&a, "base");
+    git(&a, &["checkout", "-qb", "feature"]);
+    write(&a, "f.txt", "change\n");
+    commit_all(&a, "feat");
+    git(&a, &["checkout", "-q", "main"]);
+    write(&a, "f.txt", "change\n");
+    write(&a, "other.txt", "x\n");
+    commit_all(&a, "main-same");
+    // 让 topic 分支上造一个必然冲突但最终解决为 HEAD 的场景。
+    git(&a, &["checkout", "-qb", "topic", "HEAD~1"]);
+    write(&a, "f.txt", "topic\n");
+    commit_all(&a, "topic-change");
+    let topic_sha = git_out(&a, &["rev-parse", "HEAD"]);
+    git(&a, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&a).unwrap();
+    let o = repo.cherry_pick(&topic_sha).unwrap();
+    assert!(matches!(o, UpdateOutcome::Conflicted { .. }));
+    repo.resolve_take_side(Path::new("f.txt"), Side::Ours)
+        .unwrap();
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    assert!(!a.join(".git/CHERRY_PICK_HEAD").exists());
+    cleanup(&[&a]);
+
+    // Revert:解决为与 HEAD 相同 -> continue 自动 --skip 完成。
+    let b = init_repo("rev-empty");
+    write(&b, "f.txt", "base\n");
+    commit_all(&b, "base");
+    write(&b, "f.txt", "c1\n");
+    commit_all(&b, "c1");
+    let c1_sha = git_out(&b, &["rev-parse", "HEAD"]);
+    write(&b, "f.txt", "c2\n");
+    commit_all(&b, "c2");
+    let repo_b = Repo::open(&b).unwrap();
+    let o = repo_b.revert(&c1_sha).unwrap();
+    assert!(matches!(o, UpdateOutcome::Conflicted { .. }));
+    repo_b
+        .resolve_take_side(Path::new("f.txt"), Side::Ours)
+        .unwrap();
+    assert!(matches!(
+        repo_b.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    assert!(!b.join(".git/REVERT_HEAD").exists());
+    cleanup(&[&b]);
+}
+
+#[test]
+fn autostash_same_process_unique_labels_keep_unapplied_backups() {
+    let (a, remote, b) = setup_conflict("stash-uniq");
+    let repo = Repo::open(&b).unwrap();
+
+    // 第一次 autostash 冲突(保留 stash1)
+    write(&b, "dirty1.txt", "dirty1\n");
+    let o1 = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    let s1 = match o1 {
+        UpdateOutcome::Conflicted {
+            autostash: Some(s), ..
+        } => s,
+        other => panic!("预期 Conflicted + autostash,实际 {other:?}"),
+    };
+    git(&b, &["merge", "--abort"]);
+
+    // 原生 abort 未贴回的储藏不能被无参数的 continue 误删。
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    repo.finish_stash_restore(None).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+
+    // 相同分支再次合并时工作区干净，旧储藏不能被新整合认领。
+    let clean = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    assert!(matches!(
+        clean,
+        UpdateOutcome::Conflicted {
+            autostash: None,
+            ..
+        }
+    ));
+    assert!(repo.conflict_state().unwrap().autostash.is_none());
+    assert!(repo.abort_update(Some(s1.clone())).is_err());
+    repo.abort_update(None).unwrap();
+    assert!(!b.join("dirty1.txt").exists());
+
+    // 第二次 autostash 冲突(保留 stash2,与 stash1 同进程)
+    write(&b, "dirty2.txt", "dirty2\n");
+    let o2 = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    let s2 = match o2 {
+        UpdateOutcome::Conflicted {
+            autostash: Some(s), ..
+        } => s,
+        other => panic!("预期 Conflicted + autostash,实际 {other:?}"),
+    };
+    assert_ne!(s1.label, s2.label, "同进程两次 autostash label 必须唯一");
+
+    git(&b, &["merge", "--abort"]);
+    let before = repo.stashes().unwrap();
+    assert_eq!(before.len(), 2);
+
+    // 即使旧请求仍持有 s1 的标签，两个储藏都没有贴回，均需保留。
+    repo.finish_stash_restore(Some(s1.clone())).unwrap();
+    let after = repo.stashes().unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|entry| entry.message.contains(&s1.label)));
+    assert!(after.iter().any(|entry| entry.message.contains(&s2.label)));
+    cleanup(&[&a, &remote, &b]);
+}
+
+#[test]
+fn continue_update_returns_stash_restore_conflict_after_merge_conflict() {
+    let base2 = init_repo("mt-stash2");
+    let remote2 = bare_remote("mt-stash2-remote");
+    git(
+        &base2,
+        &["remote", "add", "origin", remote2.to_str().unwrap()],
+    );
+    write(&base2, "f.txt", "a\nb\nc\n");
+    write(&base2, "g.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    commit_all(&base2, "init");
+    git(&base2, &["push", "-qu", "origin", "main"]);
+    let other2 = clone(&remote2, "mt-stash2-other");
+    write(&other2, "f.txt", "a\nREMOTE\nc\n");
+    write(&other2, "g.txt", "1\n2\n3\n4\n5\n6\n7\n8\nREMOTE9\n10\n");
+    commit_all(&other2, "remote-fg");
+    git(&other2, &["push", "-q", "origin", "main"]);
+    write(&base2, "f.txt", "a\nLOCAL\nc\n");
+    commit_all(&base2, "local-f");
+    // 本地未提交修改 g.txt 第 9 行(与 remote 同行),merge 阶段只有 f.txt 冲突。
+    write(&base2, "g.txt", "1\n2\n3\n4\n5\n6\n7\n8\nDIRTY9\n10\n");
+
+    let repo = Repo::open(&base2).unwrap();
+    let o = repo
+        .execute_update(&UpdateOptions::default(), &CancelToken::default())
+        .unwrap();
+    let (files, autostash) = match o {
+        UpdateOutcome::Conflicted { files, autostash } => (files, autostash),
+        x => panic!("预期 merge 冲突,实际 {x:?}"),
+    };
+    assert_eq!(files, vec![PathBuf::from("f.txt")]);
+    assert!(autostash.is_some());
+
+    repo.resolve_take_side(Path::new("f.txt"), Side::Theirs)
+        .unwrap();
+    let next = repo.continue_update(autostash, false).unwrap();
+    match next {
+        UpdateOutcome::StashRestoreConflict { files } => {
+            assert_eq!(files, vec![PathBuf::from("g.txt")]);
+        }
+        x => panic!("预期 StashRestoreConflict([g.txt]),实际 {x:?}"),
+    }
+    let st = repo.conflict_state().unwrap();
+    assert_eq!(st.kind, IntegrationKind::None);
+    assert_eq!(st.files.len(), 1);
+    assert_eq!(st.files[0].path, PathBuf::from("g.txt"));
+    cleanup(&[&base2, &remote2, &other2]);
+}
+
+#[test]
+fn modify_delete_missing_workdir_keep_errors_and_delete_modify_remove_succeeds() {
+    let a = setup_conflict_kinds("md-missing");
+    let repo = Repo::open(&a).unwrap();
+
+    // UD 工作区文件被外部删除后 resolve_keep 应报错而非静默按删除提交。
+    std::fs::remove_file(a.join("moddel.txt")).unwrap();
+    assert!(
+        repo.resolve_keep(Path::new("moddel.txt")).is_err(),
+        "工作区缺失时 resolve_keep 应拒绝"
+    );
+
+    // DU 工作区已被外部删除,resolve_remove 仍应成功清除冲突 stage。
+    let _ = std::fs::remove_file(a.join("delmod.txt"));
+    repo.resolve_remove(Path::new("delmod.txt")).unwrap();
+    let remaining = gitcore::conflicted_files(&repo).unwrap();
+    assert!(!remaining.contains(&PathBuf::from("delmod.txt")));
+    cleanup(&[&a]);
+}
+
+#[test]
+fn resolve_file_creates_missing_parent_dirs() {
+    let a = init_repo("deep-dir");
+    std::fs::create_dir_all(a.join("deep/a/b")).unwrap();
+    write(&a, "deep/a/b/f.txt", "1\n2\n3\n");
+    commit_all(&a, "base");
+    git(&a, &["checkout", "-qb", "feature"]);
+    write(&a, "deep/a/b/f.txt", "1\nT\n3\n");
+    commit_all(&a, "theirs");
+    git(&a, &["checkout", "-q", "main"]);
+    write(&a, "deep/a/b/f.txt", "1\nO\n3\n");
+    commit_all(&a, "ours");
+    assert!(!git_try(&a, &["merge", "feature"]));
+
+    std::fs::remove_dir_all(a.join("deep")).unwrap();
+    let repo = Repo::open(&a).unwrap();
+    repo.resolve_file(Path::new("deep/a/b/f.txt"), "resolved\n")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(a.join("deep/a/b/f.txt")).unwrap(),
+        "resolved\n"
+    );
+    assert!(matches!(
+        repo.continue_update(None, false).unwrap(),
+        UpdateOutcome::Resolved
+    ));
+    cleanup(&[&a]);
+}
+
+// ========== 拓扑图引用装饰 / 合并提交标记 / 分支合并精确结果 ==========
+
+#[test]
+fn log_topology_exposes_refs_and_is_merge() {
+    let dir = init_repo("topo-refs");
+    write(&dir, "a.txt", "base");
+    commit_all(&dir, "base");
+    git(&dir, &["tag", "v1"]);
+
+    git(&dir, &["checkout", "-qb", "feat/x"]);
+    write(&dir, "b.txt", "feature");
+    commit_all(&dir, "feat1");
+
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, "c.txt", "main");
+    commit_all(&dir, "main1");
+    git(&dir, &["merge", "--no-ff", "feat/x", "-m", "merge feat"]);
+    git(&dir, &["tag", "v2"]);
+    git(&dir, &["branch", "alias"]);
+
+    let repo = Repo::open(&dir).unwrap();
+    let log = repo
+        .log_topology(&gitcore::LogOptions {
+            max_count: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let by_msg = |msg: &str| {
+        log.commits
+            .iter()
+            .find(|c| c.entry.message == msg)
+            .unwrap_or_else(|| panic!("缺少提交 {msg}"))
+    };
+    let merge = by_msg("merge feat");
+    assert!(merge.is_merge, "合并提交应标记 is_merge");
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "main".into(),
+        kind: gitcore::CommitRefKind::Head,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "alias".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "v2".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    let feat = by_msg("feat1");
+    assert!(!feat.is_merge);
+    assert!(feat.refs.contains(&gitcore::CommitRef {
+        name: "feat/x".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+
+    let base = by_msg("base");
+    assert!(!base.is_merge);
+    assert!(base.refs.contains(&gitcore::CommitRef {
+        name: "v1".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    cleanup(&[&dir]);
+}
+
+#[test]
+fn log_merged_exposes_anchor_repo_path_refs_and_is_merge() {
+    let main = init_repo("merged-refs-main");
+    write(&main, "a.txt", "base");
+    commit_all(&main, "base");
+    git(&main, &["tag", "v1"]);
+
+    git(&main, &["checkout", "-qb", "feature"]);
+    write(&main, "b.txt", "feature");
+    commit_all(&main, "feature");
+    git(&main, &["checkout", "-q", "main"]);
+    write(&main, "c.txt", "main");
+    commit_all(&main, "main1");
+    git(
+        &main,
+        &["merge", "--no-ff", "feature", "-m", "merge feature"],
+    );
+    git(&main, &["tag", "v2"]);
+    git(&main, &["branch", "alias"]);
+
+    let sub = init_repo("merged-refs-sub");
+    write(&sub, "s.txt", "sub");
+    commit_all(&sub, "sub1");
+    let sub_url = sub.to_string_lossy().to_string();
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_url,
+            "sub",
+        ],
+    );
+    commit_all(&main, "add sub");
+
+    let repo = Repo::open(&main).unwrap();
+    let full = repo
+        .log_merged(&gitcore::LogOptions {
+            max_count: 100,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(full.anchor_repo_path.is_none(), "首页无 anchor_repo_path");
+    assert!(full.entries.len() > 1);
+    let merge = full
+        .entries
+        .iter()
+        .find(|e| e.entry.message == "merge feature")
+        .unwrap();
+    assert!(merge.is_merge);
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "alias".into(),
+        kind: gitcore::CommitRefKind::Local,
+    }));
+    assert!(merge.refs.contains(&gitcore::CommitRef {
+        name: "v2".into(),
+        kind: gitcore::CommitRefKind::Tag,
+    }));
+
+    let page = repo
+        .log_merged(&gitcore::LogOptions {
+            max_count: 100,
+            skip: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page.anchor_repo_path.as_deref(),
+        Some(full.entries[0].repo_path.as_str())
+    );
+
+    cleanup(&[&main, &sub]);
+}
+
+#[test]
+fn merge_branch_with_mode_reports_exact_outcomes() {
+    // AlreadyUpToDate:脏工作区也应恢复改动且不残留 stash。
+    let a = init_repo("mb-mode-utd");
+    write(&a, "a.txt", "base");
+    commit_all(&a, "base");
+    git(&a, &["checkout", "-qb", "feature"]);
+    let repo = Repo::open(&a).unwrap();
+    write(&a, "a.txt", "dirty");
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(out, UpdateOutcome::AlreadyUpToDate),
+        "实际 {out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(a.join("a.txt")).unwrap(), "dirty");
+    assert!(repo.stashes().unwrap().is_empty(), "不应残留 autostash");
+    cleanup(&[&a]);
+
+    // FastForwarded:线性领先直接快进。
+    let b = init_repo("mb-mode-ff");
+    write(&b, "a.txt", "base");
+    commit_all(&b, "base");
+    git(&b, &["checkout", "-qb", "feature"]);
+    write(&b, "b.txt", "feature");
+    commit_all(&b, "feature");
+    git(&b, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&b).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(out, UpdateOutcome::FastForwarded { commits: 1 }),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        head_sha(&b),
+        git_out(&b, &["rev-parse", "refs/heads/feature"])
+    );
+    cleanup(&[&b]);
+
+    // Integrated:分叉历史产生合并提交。
+    let c = init_repo("mb-mode-merge");
+    write(&c, "a.txt", "base");
+    commit_all(&c, "base");
+    git(&c, &["checkout", "-qb", "feature"]);
+    write(&c, "b.txt", "feature");
+    commit_all(&c, "feature");
+    git(&c, &["checkout", "-q", "main"]);
+    write(&c, "c.txt", "main");
+    commit_all(&c, "main");
+    let repo = Repo::open(&c).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), false)
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            UpdateOutcome::Integrated {
+                commits: 2,
+                strategy: IntegrationStrategy::Merge,
+            }
+        ),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        git_out(&c, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        3,
+        "合并提交应有两个 parent"
+    );
+    cleanup(&[&c]);
+
+    // no_ff=true:本可快进也强制生成合并提交(两个 parent)。
+    let d = init_repo("mb-mode-noff");
+    write(&d, "a.txt", "base");
+    commit_all(&d, "base");
+    git(&d, &["checkout", "-qb", "feature"]);
+    write(&d, "b.txt", "feature");
+    commit_all(&d, "feature");
+    git(&d, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&d).unwrap();
+    let out = repo
+        .merge_branch_with_mode("feature", &UpdateOptions::default(), true)
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            UpdateOutcome::Integrated {
+                commits: 2,
+                strategy: IntegrationStrategy::Merge,
+            }
+        ),
+        "实际 {out:?}"
+    );
+    assert_eq!(
+        git_out(&d, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        3,
+        "no_ff 应强制生成两个 parent 的合并提交"
+    );
+    cleanup(&[&d]);
 }

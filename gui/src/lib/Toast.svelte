@@ -6,6 +6,7 @@
     kind = "info",
     duration = 3500,
     action,
+    closable = true,
     onClose,
   }: {
     message: string;
@@ -14,6 +15,8 @@
     duration?: number;
     // 可选动作按钮(如危险操作后的「撤销」);点击后由动作方负责关闭/替换 toast。
     action?: { label: string; onAction: () => void };
+    // 是否显示右上角关闭按钮（持久进度提示可隐藏，只保留取消动作）。
+    closable?: boolean;
     onClose: () => void;
   } = $props();
 
@@ -30,7 +33,12 @@
   });
 </script>
 
-<div class="toast toast-{kind}" role="status" aria-live="polite">
+<div
+  class="toast toast-{kind}"
+  role="status"
+  aria-live="polite"
+  style="--toast-duration: {duration}ms"
+>
   <span class="toast-icon">
     {kind === "success" ? "✓" : kind === "error" ? "✕" : "⋯"}
   </span>
@@ -40,7 +48,12 @@
       >{action.label}</button
     >
   {/if}
-  <button class="toast-close" onclick={onClose} aria-label="关闭">×</button>
+  {#if closable}
+    <button class="toast-close" onclick={onClose} aria-label="关闭">×</button>
+  {/if}
+  {#if duration > 0}
+    <div class="toast-progress" aria-hidden="true"></div>
+  {/if}
 </div>
 
 <style>
@@ -74,36 +87,36 @@
     }
   }
   .toast-success {
-    border-color: rgba(86, 211, 100, 0.35);
+    border-color: rgba(var(--neon-rgb), 0.35);
     box-shadow:
       0 8px 32px rgba(0, 0, 0, 0.5),
-      0 0 12px rgba(86, 211, 100, 0.15);
+      0 0 12px rgba(var(--neon-rgb), 0.15);
   }
   .toast-error {
-    border-color: rgba(247, 120, 139, 0.35);
+    border-color: rgba(var(--error-rgb), 0.35);
     box-shadow:
       0 8px 32px rgba(0, 0, 0, 0.5),
-      0 0 12px rgba(247, 120, 139, 0.15);
+      0 0 12px rgba(var(--error-rgb), 0.15);
   }
   .toast-info {
-    border-color: rgba(88, 166, 255, 0.35);
+    border-color: rgba(var(--cyan-rgb), 0.35);
     box-shadow:
       0 8px 32px rgba(0, 0, 0, 0.5),
-      0 0 12px rgba(88, 166, 255, 0.15);
+      0 0 12px rgba(var(--cyan-rgb), 0.15);
   }
   .toast-action {
     flex-shrink: 0;
-    background: rgba(88, 166, 255, 0.14);
-    border: 1px solid rgba(88, 166, 255, 0.35);
+    background: rgba(var(--cyan-rgb), 0.14);
+    border: 1px solid rgba(var(--cyan-rgb), 0.35);
     border-radius: 4px;
-    color: var(--accent-blue, #58a6ff);
+    color: var(--accent-cyan);
     cursor: pointer;
     font-size: 12px;
     font-weight: 600;
     padding: 2px 10px;
   }
   .toast-action:hover {
-    background: rgba(88, 166, 255, 0.26);
+    background: rgba(var(--cyan-rgb), 0.26);
   }
   .toast-icon {
     flex-shrink: 0;
@@ -111,7 +124,7 @@
     line-height: 1.2;
   }
   .toast-success .toast-icon {
-    color: #56d364;
+    color: var(--neon-text);
   }
   .toast-error .toast-icon {
     color: var(--color-error);
@@ -139,5 +152,9 @@
   .toast-close:hover {
     color: var(--text-primary);
     background: var(--bg-hover);
+  }
+  /* 赛博透明主题下显示激光倒计时进度条，其余主题隐藏。 */
+  .toast-progress {
+    display: none;
   }
 </style>

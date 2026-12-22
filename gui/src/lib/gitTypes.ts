@@ -37,7 +37,16 @@ export interface FileStatus {
   state: FileState;
 }
 
-export type SubStatus = "Clean" | "Dirty" | "Detached" | "Uninitialized";
+export type SubStatus =
+  "Clean" | "Dirty" | "Detached" | "Uninitialized" | "Unavailable";
+
+export interface Submodule {
+  name: string;
+  path: string;
+  status: SubStatus;
+  snapshot: RepoStatus | null;
+  warning: string | null;
+}
 
 export interface RepoStatus {
   branch: string | null;
@@ -47,7 +56,7 @@ export interface RepoStatus {
   dirty: boolean;
   conflicted: string[];
   files: FileStatus[];
-  submodules: { name: string; path: string; status: SubStatus }[];
+  submodules: Submodule[];
   integration: IntegrationKind;
 }
 
@@ -60,6 +69,8 @@ export interface RepoView {
   path: string;
   label: string;
   isMain: boolean;
+  parentPath: string | null;
+  depth: number;
   subRelPath: string | null;
   subStatus: SubStatus | null;
   branch: string | null;
@@ -96,7 +107,16 @@ export interface StashRef {
 }
 
 export type ConflictKind =
-  "BothModified" | "ModifyDelete" | "DeleteModify" | "AddAdd" | "Binary";
+  | "BothModified"
+  | "ModifyDelete"
+  | "DeleteModify"
+  | "AddAdd"
+  | "Binary"
+  | "Submodule"
+  | "Symlink"
+  | "AddedByUs"
+  | "AddedByThem"
+  | "BothDeleted";
 export type IntegrationKind =
   "Merge" | "Rebase" | "CherryPick" | "Revert" | "None";
 
@@ -109,9 +129,11 @@ export interface ConflictState {
   kind: IntegrationKind;
   files: ConflictFile[];
   autostash: StashRef | null;
+  restore_warning?: string | null;
 }
 
 export interface BranchDiff {
+  repoPath?: string;
   branch: string;
   files: FileDiff[];
 }
@@ -125,7 +147,10 @@ export interface LogEntry {
 }
 
 export interface CompareResult {
+  repoPath: string;
   branch: string;
+  branchRef: string;
+  isRemote: boolean;
   incoming: LogEntry[];
   outgoing: LogEntry[];
 }

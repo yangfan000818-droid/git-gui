@@ -27,6 +27,16 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
+  import DiffModal from "./DiffModal.svelte";
+  import {
+    buildCompressedDiffTree,
+    diffStats,
+    flattenTreeFiles,
+    type DiffLine,
+    type DiffTreeNode,
+    type FileDiff,
+    type Hunk,
+  } from "./diffTree";
 
   let highlighter = $state<HighlighterGeneric<any, any> | null>(null);
 
@@ -72,27 +82,10 @@
     }
   }
 
-  type LineKind = "Context" | "Added" | "Removed";
-  interface DiffLine {
-    kind: LineKind;
-    content: string;
-  }
-  interface Hunk {
-    old_start: number;
-    new_start: number;
-    heading: string;
-    lines: DiffLine[];
-    raw: string;
-  }
-  interface FileDiff {
-    path: string;
-    binary: boolean;
-    hunks: Hunk[];
-    header_raw: string;
-  }
-
   let {
     files,
+    repoPath,
+    revision = null,
     interactive = false,
     compact = false,
     selectedLines = new Map() as Map<number, Set<number>>,
@@ -105,8 +98,11 @@
     operating = false,
     onFileHistory,
     onBlame,
+    onClose,
   }: {
     files: FileDiff[];
+    repoPath?: string;
+    revision?: string | null;
     interactive?: boolean;
     compact?: boolean;
     selectedLines?: Map<number, Set<number>>;
@@ -119,6 +115,7 @@
     operating?: boolean;
     onFileHistory?: (filePath: string) => void;
     onBlame?: (filePath: string) => void;
+    onClose?: () => void;
   } = $props();
 
   function hunkLines(h: Hunk): {
@@ -159,16 +156,10 @@
     return selectedLines.get(hi)?.has(idx) ?? false;
   }
 
-  // ── 树形目录分组 ──
-  interface TreeNode {
-    name: string;
-    path: string;
-    children: TreeNode[];
-    file: FileDiff | null;
-  }
-
+  // ── 树形目录分组（压缩连续单子目录） ──
   let collapsedDirs = $state(new Set<string>());
   let expandedFiles = $state(new Set<string>());
+  let modalFilePath = $state<string | null>(null);
 
   function toggleDir(path: string) {
     if (collapsedDirs.has(path)) collapsedDirs.delete(path);
@@ -187,6 +178,12 @@
     else expandedFiles.add(path);
     expandedFiles = new Set(expandedFiles);
   }
+  function openModal(file: FileDiff) {
+    modalFilePath = file.path;
+  }
+  function closeModal() {
+    modalFilePath = null;
+  }
   function hunkKey(path: string, hi: number): string {
     return `${path}:${hi}`;
   }
@@ -196,40 +193,18 @@
     expandedHunks = new Set(expandedHunks);
   }
 
-  let rootNodes = $derived.by(() => {
-    const root: TreeNode = { name: "", path: "", children: [], file: null };
-    for (const f of files) {
-      const parts = f.path.split("/");
-      let node = root;
-      for (let i = 0; i < parts.length; i++) {
-        const name = parts[i];
-        const isFile = i === parts.length - 1;
-        const fullPath = parts.slice(0, i + 1).join("/");
-        let child = node.children.find((c) => c.name === name);
-        if (!child) {
-          child = {
-            name,
-            path: fullPath,
-            children: [],
-            file: isFile ? f : null,
-          };
-          node.children.push(child);
-        }
-        node = child;
-      }
-    }
-    // Sort: directories first, then files, alphabetical within each
-    const sort = (nodes: TreeNode[]) => {
-      nodes.sort((a, b) => {
-        const aIsDir = a.file === null;
-        const bIsDir = b.file === null;
-        if (aIsDir !== bIsDir) return aIsDir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-      for (const n of nodes) sort(n.children);
-    };
-    sort(root.children);
-    return root.children;
+  let rootNodes = $derived(buildCompressedDiffTree(files));
+  let orderedFiles = $derived(compact ? files : flattenTreeFiles(rootNodes));
+  let modalIndex = $derived(
+    modalFilePath
+      ? orderedFiles.findIndex((f) => f.path === modalFilePath)
+      : -1,
+  );
+
+  // 切换提交/文件集合时关闭大窗，避免残留旧提交视图。
+  $effect(() => {
+    void files;
+    modalFilePath = null;
   });
 
   // ── 行内字符级 diff(LCS) ──
@@ -578,13 +553,14 @@
   {/if}
 {/snippet}
 
-{#snippet renderTree(nodes: TreeNode[], depth: number)}
+{#snippet renderTree(nodes: DiffTreeNode[], depth: number)}
   {#each nodes as node}
     {#if node.file === null}
       <!-- directory node -->
       <button
         class="tree-row"
-        style="padding-left:{12 + depth * 16}px"
+        style="padding-left:{10 + depth * 14}px"
+        title={node.path}
         onclick={() => toggleDir(node.path)}
       >
         <span class="tree-caret"
@@ -596,16 +572,18 @@
         {@render renderTree(node.children, depth + 1)}
       {/if}
     {:else}
-      <!-- file node -->
-      <div
-        class="diff-file"
-        style="margin-left:{8 + depth * 16}px; margin-right:0; width:auto;"
-      >
+      {@const stats = diffStats(node.file)}
+      {@const isExpanded = expandedFiles.has(node.path)}
+      <!-- file node: 卡片满宽展开，仅标题行缩进 -->
+      <div class="diff-file diff-file-tree">
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <div
           class="diff-header"
+          style="padding-left:{10 + depth * 14}px"
           role="button"
           tabindex="0"
+          aria-expanded={isExpanded}
+          title={isExpanded ? "点击收起 diff" : "点击展开 diff"}
           onclick={() => toggleFile(node.path)}
           onkeydown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
@@ -614,10 +592,21 @@
             }
           }}
         >
-          <span class="file-caret"
-            >{expandedFiles.has(node.path) ? "▾" : "▸"}</span
-          >
-          <span class="diff-path">{node.name}</span>
+          <span class="file-caret" aria-hidden="true">
+            {isExpanded ? "▾" : "▸"}
+          </span>
+          <span class="diff-path" title={node.file.path}>{node.name}</span>
+          {#if node.file.binary}
+            <span class="diff-stats"><span class="stat-bin">二进制</span></span>
+          {:else}
+            <span class="diff-stats">
+              {#if stats.added > 0}<span class="stat-add">+{stats.added}</span
+                >{/if}
+              {#if stats.removed > 0}<span class="stat-del"
+                  >-{stats.removed}</span
+                >{/if}
+            </span>
+          {/if}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <span
@@ -625,6 +614,12 @@
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => e.stopPropagation()}
           >
+            <button
+              type="button"
+              class="history-btn"
+              onclick={() => openModal(node.file!)}
+              title="在大窗中查看">大窗</button
+            >
             {#if onFileHistory}
               <button
                 class="history-btn"
@@ -641,7 +636,7 @@
             {/if}
           </span>
         </div>
-        {#if expandedFiles.has(node.path)}
+        {#if isExpanded}
           {@render renderFileDiff(node.file!)}
         {/if}
       </div>
@@ -653,12 +648,18 @@
   {#each files as file (file.path)}
     <div class="diff-file">
       <div class="diff-header" style="cursor:default">
-        <span class="diff-path"
+        <span class="diff-path" title={file.path}
           >{file.path.includes("/")
             ? file.path.slice(file.path.lastIndexOf("/") + 1)
             : file.path}</span
         >
         <span class="file-actions">
+          <button
+            type="button"
+            class="history-btn"
+            onclick={() => openModal(file)}
+            title="在大窗中查看">大窗</button
+          >
           {#if onFileHistory}
             <button
               class="history-btn"
@@ -673,6 +674,14 @@
               title="查看 blame">blame</button
             >
           {/if}
+          {#if onClose}
+            <button
+              class="history-btn diff-close-btn"
+              onclick={onClose}
+              title="关闭右侧预览"
+              aria-label="关闭右侧预览">✕</button
+            >
+          {/if}
         </span>
       </div>
       {@render renderFileDiff(file)}
@@ -680,6 +689,26 @@
   {/each}
 {:else}
   {@render renderTree(rootNodes, 0)}
+{/if}
+
+{#if modalIndex >= 0}
+  <DiffModal
+    files={orderedFiles}
+    currentIndex={modalIndex}
+    {repoPath}
+    {revision}
+    onSelectIndex={(i) => {
+      const target = orderedFiles[i];
+      if (target) modalFilePath = target.path;
+    }}
+    onClose={closeModal}
+    {onFileHistory}
+    {onBlame}
+  >
+    {#snippet renderDiff(file)}
+      {@render renderFileDiff(file)}
+    {/snippet}
+  </DiffModal>
 {/if}
 
 <style>
@@ -724,6 +753,12 @@
     margin-top: 3px;
     margin-bottom: 3px;
   }
+  .diff-file-tree {
+    margin-left: 0;
+    margin-right: 0;
+    width: 100%;
+    box-sizing: border-box;
+  }
   .diff-header {
     display: flex;
     align-items: center;
@@ -744,11 +779,32 @@
     background: var(--bg-hover);
   }
   .file-caret {
-    width: 12px;
+    width: 14px;
     flex-shrink: 0;
     text-align: center;
-    font-size: 10px;
+    font-size: 11px;
+    line-height: 1;
     color: var(--text-muted);
+  }
+  .diff-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    font-family:
+      ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .stat-add {
+    color: var(--accent-neon);
+  }
+  .stat-del {
+    color: var(--color-error);
+  }
+  .stat-bin {
+    color: var(--text-muted);
+    font-weight: 400;
   }
   .diff-path {
     margin: 0;
@@ -783,6 +839,15 @@
     background: var(--bg-hover);
     border-color: var(--accent-cyan);
     color: var(--accent-cyan);
+  }
+  .diff-close-btn {
+    padding: 4px 8px;
+    line-height: 1;
+  }
+  .diff-close-btn:hover {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: var(--danger-bg-soft);
   }
   .diff-content {
     padding: 4px 0;
@@ -880,17 +945,17 @@
   }
   .btn-stage {
     color: var(--accent-neon);
-    border-color: rgba(86, 211, 100, 0.25);
+    border-color: rgba(var(--neon-rgb), 0.25);
   }
   .btn-stage:hover {
-    background: rgba(86, 211, 100, 0.1);
+    background: rgba(var(--neon-rgb), 0.1);
   }
   .btn-unstage {
     color: var(--color-error);
-    border-color: rgba(247, 120, 139, 0.25);
+    border-color: rgba(var(--error-rgb), 0.25);
   }
   .btn-unstage:hover {
-    background: rgba(247, 120, 139, 0.1);
+    background: rgba(var(--error-rgb), 0.1);
   }
 
   .diff-line {

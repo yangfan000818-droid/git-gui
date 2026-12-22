@@ -69,6 +69,8 @@ pub enum SubmoduleUpdate {
     SyncedToRecorded,
     /// 跳过:子仓当前分支没有 upstream,无拉取目标。
     SkippedNoUpstream,
+    /// 独立仓库处于游离 HEAD,保留当前检出。
+    SkippedDetached,
     /// pull 产生冲突,停下交前端进 ConflictView 解决;
     /// 携带子仓绝对路径(供 continue/abort 定位)+ 冲突文件 + 保留的 autostash。
     Conflicted {
@@ -117,6 +119,9 @@ pub(crate) fn execute_update_streaming(
 
     phase(on_progress, "正在分析提交");
     let (behind, ahead) = ahead_behind(repo)?;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if behind == 0 {
         return Ok(UpdateOutcome::AlreadyUpToDate);
     }
@@ -124,10 +129,17 @@ pub(crate) fn execute_update_streaming(
     // ① 脏工作区保护:先 stash。
     let label = stash::autostash_label();
     phase(on_progress, "正在暂存工作区改动");
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let autostash = stash::autostash_push(repo, &label)?;
 
     // ② 整合:本地无领先提交则快进,否则按策略合并/变基。
     phase(on_progress, "正在整合");
+    // 还没启动整合，只需还原本次储藏，不能中止其他进程刚开始的整合。
+    if cancel.is_cancelled() {
+        return restore_after_failure(repo, autostash, Error::Cancelled);
+    }
     let integration = if ahead == 0 {
         fast_forward(repo)
     } else {
@@ -145,8 +157,8 @@ pub(crate) fn execute_update_streaming(
     };
 
     if conflicted {
-        // rerere 可能已重放解法:把已无冲突标记的文件自动标记为已解决。
-        auto_resolve_rerere(repo)?;
+        stash::record_integration(repo, autostash.as_ref())?;
+        // rerere.autoUpdate 会暂存成功重放的文件。以 Git 索引为准，标记宽度可由属性自定义。
         let remaining = crate::conflict::conflicted_files(repo)?;
         if remaining.is_empty() {
             // 全部被 rerere 解决 → 无需人工,直接完成整合。
@@ -198,65 +210,66 @@ pub(crate) fn continue_update(
     autostash: Option<StashRef>,
     recurse_submodules: bool,
 ) -> Result<UpdateOutcome, Error> {
-    let remaining = crate::conflict::conflicted_files(repo)?;
-    if !remaining.is_empty() {
-        // 还有没解决的,原样退回。
-        return Ok(UpdateOutcome::Conflicted {
-            files: remaining,
-            autostash,
-        });
-    }
+    let outcome = repo.with_write_lock(|| {
+        stash::check_integration(repo, autostash.as_ref())?;
+        let remaining = crate::conflict::conflicted_files(repo)?;
+        if !remaining.is_empty() {
+            // 还有没解决的,原样退回。
+            return Ok(Some(UpdateOutcome::Conflicted {
+                files: remaining,
+                autostash: autostash.clone(),
+            }));
+        }
 
-    match in_progress(repo)? {
-        Some(Integration::Merge) => {
-            repo.git(&["-c", "rerere.enabled=true", "commit", "--no-edit"])?;
-        }
-        Some(Integration::Rebase) => {
-            // 跳过 editor,用现成 message 继续。
-            let out = repo.git_checked(&[
-                "-c",
-                "rerere.enabled=true",
-                "-c",
-                "core.editor=true",
-                "rebase",
-                "--continue",
-            ])?;
-            if !out.success {
-                // 序列里的下一个提交又冲突了(交互式变基/多提交变基常见):
-                // 重新探测,有真冲突就回到 ConflictView,让上层再调一次 continue 推进。
-                auto_resolve_rerere(repo)?;
-                let files = crate::conflict::conflicted_files(repo)?;
-                if !files.is_empty() {
-                    return Ok(UpdateOutcome::Conflicted { files, autostash });
+        match in_progress(repo)? {
+            Some(Integration::Merge) => {
+                let out = repo.git_checked(&[
+                    "-c",
+                    "rerere.enabled=true",
+                    "-c",
+                    "rerere.autoUpdate=true",
+                    "commit",
+                    "--no-edit",
+                ])?;
+                if !out.success {
+                    let files = crate::conflict::conflicted_files(repo)?;
+                    if !files.is_empty() {
+                        return Ok(Some(UpdateOutcome::Conflicted {
+                            files,
+                            autostash: autostash.clone(),
+                        }));
+                    }
+                    return Err(Error::Git {
+                        args: vec!["commit".into(), "--no-edit".into()],
+                        code: out.code,
+                        stderr: out.stderr,
+                    });
                 }
-                return Err(Error::Git {
-                    args: vec!["rebase".into(), "--continue".into()],
-                    code: out.code,
-                    stderr: out.stderr,
-                });
             }
+            Some(Integration::Rebase) => {
+                if let Some(conflicted) = continue_sequencer(repo, "rebase", autostash.clone())? {
+                    return Ok(Some(conflicted));
+                }
+            }
+            Some(Integration::CherryPick) => {
+                if let Some(conflicted) =
+                    continue_sequencer(repo, "cherry-pick", autostash.clone())?
+                {
+                    return Ok(Some(conflicted));
+                }
+            }
+            Some(Integration::Revert) => {
+                if let Some(conflicted) = continue_sequencer(repo, "revert", autostash.clone())? {
+                    return Ok(Some(conflicted));
+                }
+            }
+            None => return Ok(Some(UpdateOutcome::Resolved)),
         }
-        Some(Integration::CherryPick) => {
-            repo.git(&[
-                "-c",
-                "core.editor=true",
-                "-c",
-                "rerere.enabled=true",
-                "cherry-pick",
-                "--continue",
-            ])?;
-        }
-        Some(Integration::Revert) => {
-            repo.git(&[
-                "-c",
-                "core.editor=true",
-                "-c",
-                "rerere.enabled=true",
-                "revert",
-                "--continue",
-            ])?;
-        }
-        None => {}
+        Ok(None)
+    })?;
+
+    if let Some(conflicted) = outcome {
+        return Ok(conflicted);
     }
 
     // 冲突解决后同步子仓库(失败不阻断:整合已提交,作为警告返回)。
@@ -279,52 +292,135 @@ pub(crate) fn continue_update(
     Ok(UpdateOutcome::Resolved)
 }
 
+/// 推进 rebase / cherry-pick / revert:遇新冲突返回 `Some(Conflicted)`;
+/// 冲突解决后变成空提交(与 HEAD 无差异)时自动 `--skip` 避免卡死。
+fn continue_sequencer(
+    repo: &Repo,
+    cmd: &str,
+    autostash: Option<StashRef>,
+) -> Result<Option<UpdateOutcome>, Error> {
+    // Git 2.54 每次提交后可能后台清理 rerere。它和下一步冲突争用 MERGE_RR.lock，
+    // 导致变基未写入 message / stopped-sha。仅在本次序列操作中推迟这项清理。
+    let out = repo.git_checked_env(
+        &[
+            "-c",
+            "rerere.enabled=true",
+            "-c",
+            "rerere.autoUpdate=true",
+            "-c",
+            "maintenance.rerere-gc.auto=0",
+            "-c",
+            "core.editor=true",
+            cmd,
+            "--continue",
+        ],
+        &[("GIT_EDITOR", "true")],
+    )?;
+    if out.success {
+        return Ok(None);
+    }
+    let files = crate::conflict::conflicted_files(repo)?;
+    if !files.is_empty() {
+        return Ok(Some(UpdateOutcome::Conflicted { files, autostash }));
+    }
+    // 仍在进行中且暂存区相对 HEAD 无净变更 = 冲突解决为空提交,尝试 --skip 收尾/推进。
+    if in_progress(repo)?.is_some() && repo.git_checked(&["diff", "--cached", "--quiet"])?.success {
+        let skip = repo.git_checked_env(
+            &[
+                "-c",
+                "rerere.enabled=true",
+                "-c",
+                "rerere.autoUpdate=true",
+                "-c",
+                "maintenance.rerere-gc.auto=0",
+                "-c",
+                "core.editor=true",
+                cmd,
+                "--skip",
+            ],
+            &[("GIT_EDITOR", "true")],
+        )?;
+        if skip.success {
+            return Ok(None);
+        }
+        let files = crate::conflict::conflicted_files(repo)?;
+        if !files.is_empty() {
+            return Ok(Some(UpdateOutcome::Conflicted { files, autostash }));
+        }
+    }
+    Err(Error::Git {
+        args: vec![cmd.into(), "--continue".into()],
+        code: out.code,
+        stderr: out.stderr,
+    })
+}
+
 /// 完成 stash 还原冲突的解决:校验无残留冲突后丢弃已贴回的 autostash;
-/// 改动作为 WIP 留在工作区(不提交)。autostash 为 None 时按 label 扫描定位。
+/// 改动作为 WIP 留在工作区。仅清理本次已贴回的储藏，部分还原时保留备份。
 pub(crate) fn finish_stash_restore(repo: &Repo, autostash: Option<StashRef>) -> Result<(), Error> {
-    let remaining = crate::conflict::conflicted_files(repo)?;
-    if !remaining.is_empty() {
-        return Err(Error::Precondition("仍有未解决的冲突文件".into()));
-    }
-    let stash = match autostash {
-        Some(s) => Some(s),
-        None => stash::find_autostash(repo)?,
-    };
-    if let Some(stash) = stash {
-        stash::drop_autostash(repo, &stash)?;
-    }
-    Ok(())
+    repo.with_write_lock(|| {
+        preflight(repo)?;
+        let remaining = crate::conflict::conflicted_files(repo)?;
+        if !remaining.is_empty() {
+            return Err(Error::Precondition("仍有未解决的冲突文件".into()));
+        }
+        let stash = match autostash {
+            Some(s) => Some(s),
+            None => stash::find_autostash(repo, false)?.0,
+        };
+        if let Some(stash) = stash {
+            stash::finish_autostash(repo, &stash, false)?;
+        }
+        Ok(())
+    })
 }
 
 /// 放弃 stash 还原:`reset --hard` 回到整合后的状态,**保留 stash**
 /// (原始工作区改动不丢,用户可重试)。
 pub(crate) fn abort_stash_restore(repo: &Repo) -> Result<(), Error> {
-    repo.git(&["reset", "--hard", "HEAD"])?;
-    Ok(())
+    repo.with_write_lock(|| {
+        preflight(repo)?;
+        let (stash, _) = stash::find_autostash(repo, false)?;
+        if stash.is_none() && crate::conflict::conflicted_files(repo)?.is_empty() {
+            return Err(Error::Precondition("还原已结束，请刷新冲突列表".into()));
+        }
+        repo.git(&["reset", "--hard", "HEAD"])?;
+        if let Some(stash) = stash {
+            stash::finish_autostash(repo, &stash, true)?;
+        }
+        Ok(())
+    })
 }
 
 /// 放弃整合,回到 Update 之前的状态(含还原 autostash)。
 pub(crate) fn abort_update(repo: &Repo, autostash: Option<StashRef>) -> Result<(), Error> {
-    match in_progress(repo)? {
-        Some(Integration::Merge) => {
-            repo.git(&["merge", "--abort"])?;
+    repo.with_write_lock(|| {
+        stash::check_integration(repo, autostash.as_ref())?;
+        match in_progress(repo)? {
+            Some(Integration::Merge) => {
+                repo.git(&["merge", "--abort"])?;
+            }
+            Some(Integration::Rebase) => {
+                repo.git(&["rebase", "--abort"])?;
+            }
+            Some(Integration::CherryPick) => {
+                repo.git(&["cherry-pick", "--abort"])?;
+            }
+            Some(Integration::Revert) => {
+                repo.git(&["revert", "--abort"])?;
+            }
+            None => return Ok(()),
         }
-        Some(Integration::Rebase) => {
-            repo.git(&["rebase", "--abort"])?;
+        // 整合已撤销,贴回脏改动通常是干净的。
+        if let Some(stash) = autostash {
+            if let PopResult::Conflict(_) = stash::autostash_pop(repo, &stash)? {
+                return Err(Error::Precondition(
+                    "整合已放弃，还原工作区时发生冲突，请刷新冲突列表".into(),
+                ));
+            }
         }
-        Some(Integration::CherryPick) => {
-            repo.git(&["cherry-pick", "--abort"])?;
-        }
-        Some(Integration::Revert) => {
-            repo.git(&["revert", "--abort"])?;
-        }
-        None => {}
-    }
-    // 整合已撤销,贴回脏改动通常是干净的。
-    if let Some(stash) = autostash {
-        stash::autostash_pop(repo, &stash)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// 未完成整合的恢复信息:待解决冲突文件 + 扫回的 autostash。
@@ -354,6 +450,8 @@ pub struct ConflictState {
     pub kind: IntegrationKind,
     pub files: Vec<crate::conflict::ConflictFile>,
     pub autostash: Option<StashRef>,
+    /// 还原同时遇到索引冲突和其他错误，解决冲突后仍需保留 stash。
+    pub restore_warning: Option<String>,
 }
 
 /// 进行中的整合类型(无则 `None`)。status 与 conflict_state 共用同一判据。
@@ -369,10 +467,14 @@ pub(crate) fn integration_kind(repo: &Repo) -> Result<IntegrationKind, Error> {
 
 /// 报告当前冲突态(总是返回;无冲突则 files 空)。供主界面在 refresh 时探测。
 pub(crate) fn conflict_state(repo: &Repo) -> Result<ConflictState, Error> {
+    let kind = integration_kind(repo)?;
+    let files = crate::conflict::classify_conflicts(repo)?;
+    let (autostash, restore_warning) = stash::find_autostash(repo, kind != IntegrationKind::None)?;
     Ok(ConflictState {
-        kind: integration_kind(repo)?,
-        files: crate::conflict::classify_conflicts(repo)?,
-        autostash: stash::find_autostash(repo)?,
+        kind,
+        files,
+        autostash,
+        restore_warning,
     })
 }
 
@@ -388,7 +490,7 @@ pub(crate) fn resume(repo: &Repo) -> Result<Option<PendingConflicts>, Error> {
     }
     Ok(Some(PendingConflicts {
         files,
-        autostash: stash::find_autostash(repo)?,
+        autostash: stash::find_autostash(repo, true)?.0,
     }))
 }
 
@@ -420,6 +522,14 @@ fn recover_or_strand(
         None => {}
     }
 
+    restore_after_failure(repo, autostash, cause)
+}
+
+fn restore_after_failure(
+    repo: &Repo,
+    autostash: Option<StashRef>,
+    cause: Error,
+) -> Result<UpdateOutcome, Error> {
     if let Some(stash) = autostash {
         match stash::autostash_pop(repo, &stash) {
             Ok(PopResult::Clean) => {}
@@ -478,21 +588,83 @@ fn update_submodules(repo: &Repo) -> Result<(), Error> {
 /// 不同于 `git submodule update --remote`(会 detach 到具体 commit):这里把子仓当独立仓库,
 /// 在其当前分支上 pull(复用 `execute_update` 的 fetch + 整合 + autostash)。
 /// detached 子仓没有分支可留,改为同步到父仓记录的 commit(对标 WebStorm);
-/// 无 upstream 的子仓跳过;冲突则回退,不留半合并状态。
+/// 无 upstream 的子仓跳过,遇到冲突交给冲突窗口。
 pub(crate) fn update_submodule_on_branch(
     main_repo: &Repo,
     sub_path: &std::path::Path,
     opts: &UpdateOptions,
 ) -> Result<SubmoduleUpdate, Error> {
-    let abs = main_repo.workdir().join(sub_path);
-    let sub = Repo::open(&abs)?;
+    update_submodule_on_branch_cancellable(main_repo, sub_path, opts, &CancelToken::default())
+}
 
-    // detached HEAD → 无分支可更新;同步到父仓记录的 commit(对标 WebStorm)。
-    // git submodule update 是超级仓库命令,从主仓执行;子仓脏会失败 → 作为错误上抛。
-    let head = sub.git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if head.trim() == "HEAD" {
-        crate::submodule::update_submodule(main_repo, sub_path)?;
-        return Ok(SubmoduleUpdate::SyncedToRecorded);
+/// 同 [`update_submodule_on_branch`],但支持经 `cancel` 中止进行中的更新。
+pub(crate) fn update_submodule_on_branch_cancellable(
+    main_repo: &Repo,
+    sub_path: &std::path::Path,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let abs = main_repo.workdir().join(sub_path);
+    if !abs.join(".git").try_exists()? {
+        return Err(Error::Precondition("子模块尚未初始化，请刷新仓库".into()));
+    }
+    let sub = Repo::open(&abs)?;
+    match update_workspace_root_cancellable(&sub, opts, cancel)? {
+        SubmoduleUpdate::SkippedDetached => {
+            crate::submodule::update_submodule_cancellable(main_repo, sub_path, cancel)?;
+            Ok(SubmoduleUpdate::SyncedToRecorded)
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+/// 批量更新里的独立仓库。已暂停的操作交给冲突窗口,避免再次 fetch 或重复整合。
+pub(crate) fn update_workspace_root(
+    repo: &Repo,
+    opts: &UpdateOptions,
+) -> Result<SubmoduleUpdate, Error> {
+    update_workspace_root_cancellable(repo, opts, &CancelToken::default())
+}
+
+/// 同 [`update_workspace_root`],但支持经 `cancel` 中止进行中的更新。
+pub(crate) fn update_workspace_root_cancellable(
+    repo: &Repo,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let files = crate::conflict::conflicted_files(repo)?;
+    if in_progress(repo)?.is_some() {
+        return Ok(SubmoduleUpdate::Conflicted {
+            repo_path: repo.workdir().to_owned(),
+            files,
+            autostash: stash::find_autostash(repo, true)?.0,
+        });
+    }
+    if !files.is_empty() || stash::find_autostash(repo, false)?.0.is_some() {
+        return Ok(SubmoduleUpdate::StashConflict {
+            repo_path: repo.workdir().to_owned(),
+            files,
+        });
+    }
+    if !repo.git_checked(&["symbolic-ref", "-q", "HEAD"])?.success {
+        return Ok(SubmoduleUpdate::SkippedDetached);
+    }
+    update_on_branch(repo, opts, cancel)
+}
+
+fn update_on_branch(
+    sub: &Repo,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<SubmoduleUpdate, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
     }
     // 当前分支无 upstream → 无拉取目标,跳过。
     let has_upstream = sub
@@ -507,49 +679,24 @@ pub(crate) fn update_submodule_on_branch(
         recurse_submodules: false,
         ..opts.clone()
     };
-    let cancel = CancelToken::default();
-    match execute_update(&sub, &sub_opts, &cancel)? {
+    match execute_update(sub, &sub_opts, cancel)? {
         UpdateOutcome::AlreadyUpToDate => Ok(SubmoduleUpdate::UpToDate),
         UpdateOutcome::FastForwarded { commits } => Ok(SubmoduleUpdate::Updated { commits }),
         UpdateOutcome::Integrated { commits, .. } => Ok(SubmoduleUpdate::Updated { commits }),
         UpdateOutcome::Resolved => Ok(SubmoduleUpdate::Updated { commits: 0 }),
         // 冲突:停下,把子仓路径 + 冲突文件 + autostash 交回前端进 ConflictView 解决。
         UpdateOutcome::Conflicted { files, autostash } => Ok(SubmoduleUpdate::Conflicted {
-            repo_path: abs,
+            repo_path: sub.workdir().to_owned(),
             files,
             autostash,
         }),
         UpdateOutcome::StashRestoreConflict { files } => Ok(SubmoduleUpdate::StashConflict {
-            repo_path: abs,
+            repo_path: sub.workdir().to_owned(),
             files,
         }),
         // 子仓的子仓同步失败:本层已 recurse_submodules=false,不会走到;兜底当作已更新。
         UpdateOutcome::SubmoduleSyncFailed { .. } => Ok(SubmoduleUpdate::Updated { commits: 0 }),
     }
-}
-
-// rerere 重放后:把 rerere 已写回解法(内容冲突且不再有冲突标记)的文件自动 add。
-//
-// 仅限内容冲突(both-modified / add-add):只有这两类才带 `<<<<<<<` 标记、才可能被
-// rerere 重放消解。modify/delete、delete/modify、二进制天生就没有冲突标记(git 把存活的
-// 一侧整份留在工作树),"无标记"并不代表已解决——它们需要用户决定保留/删除/取哪侧,
-// 绝不能在这里被当成 rerere 已解决而自动吞掉(否则会从冲突列表里凭空消失)。
-pub(crate) fn auto_resolve_rerere(repo: &Repo) -> Result<(), Error> {
-    use crate::conflict::ConflictKind;
-    for cf in crate::conflict::classify_conflicts(repo)? {
-        if !matches!(cf.kind, ConflictKind::BothModified | ConflictKind::AddAdd) {
-            continue;
-        }
-        let content = std::fs::read_to_string(repo.workdir().join(&cf.path))?;
-        if !content.lines().any(|l| l.starts_with("<<<<<<<")) {
-            let p = cf
-                .path
-                .to_str()
-                .ok_or_else(|| Error::Parse("路径含非法字符".into()))?;
-            repo.git(&["add", "--", p])?;
-        }
-    }
-    Ok(())
 }
 
 enum Integration {
@@ -695,6 +842,8 @@ fn merge(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
         "-c",
         "rerere.enabled=true",
         "-c",
+        "rerere.autoUpdate=true",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "merge",
         "--no-edit",
@@ -712,6 +861,10 @@ fn rebase(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
         "-c",
         "rerere.enabled=true",
         "-c",
+        "rerere.autoUpdate=true",
+        "-c",
+        "maintenance.rerere-gc.auto=0",
+        "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
     ];
@@ -725,15 +878,25 @@ fn rebase(repo: &Repo, ignore_whitespace: bool) -> Result<bool, Error> {
 
 // ── 分支间合并/变基(对标 WebStorm "Merge into current" / "Rebase current onto") ──
 
-fn merge_into(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<bool, Error> {
+fn merge_into(
+    repo: &Repo,
+    branch: &str,
+    ignore_whitespace: bool,
+    no_ff: bool,
+) -> Result<bool, Error> {
     let mut args = vec![
         "-c",
         "rerere.enabled=true",
+        "-c",
+        "rerere.autoUpdate=true",
         "-c",
         "merge.conflictStyle=zdiff3",
         "merge",
         "--no-edit",
     ];
+    if no_ff {
+        args.push("--no-ff");
+    }
     if ignore_whitespace {
         args.push("-Xignore-space-change");
     }
@@ -746,6 +909,10 @@ fn rebase_onto(repo: &Repo, branch: &str, ignore_whitespace: bool) -> Result<boo
     let mut args = vec![
         "-c",
         "rerere.enabled=true",
+        "-c",
+        "rerere.autoUpdate=true",
+        "-c",
+        "maintenance.rerere-gc.auto=0",
         "-c",
         "merge.conflictStyle=zdiff3",
         "rebase",
@@ -765,9 +932,19 @@ pub(crate) fn merge_branch(
     branch: &str,
     opts: &UpdateOptions,
 ) -> Result<UpdateOutcome, Error> {
+    merge_branch_with_mode(repo, branch, opts, false)
+}
+
+/// 同 [`merge_branch`],但可指定 `no_ff=true` 在可快进时仍生成合并提交。
+pub(crate) fn merge_branch_with_mode(
+    repo: &Repo,
+    branch: &str,
+    opts: &UpdateOptions,
+    no_ff: bool,
+) -> Result<UpdateOutcome, Error> {
     preflight(repo)?;
     let autostash = autostash_snapshot(repo)?;
-    integrate_branch(repo, branch, opts, autostash, false)
+    integrate_branch(repo, branch, opts, autostash, false, no_ff)
 }
 
 /// 把当前分支变基到另一个分支上(对标 WebStorm "Rebase current onto")。
@@ -778,7 +955,7 @@ pub(crate) fn rebase_branch(
 ) -> Result<UpdateOutcome, Error> {
     preflight(repo)?;
     let autostash = autostash_snapshot(repo)?;
-    integrate_branch(repo, branch, opts, autostash, true)
+    integrate_branch(repo, branch, opts, autostash, true, false)
 }
 
 fn autostash_snapshot(repo: &Repo) -> Result<Option<StashRef>, Error> {
@@ -791,39 +968,110 @@ fn autostash_snapshot(repo: &Repo) -> Result<Option<StashRef>, Error> {
     }
 }
 
+fn restore_branch_autostash(
+    repo: &Repo,
+    autostash: Option<StashRef>,
+) -> Result<Option<UpdateOutcome>, Error> {
+    if let Some(stash) = autostash {
+        if let PopResult::Conflict(files) = stash::autostash_pop(repo, &stash)? {
+            return Ok(Some(UpdateOutcome::StashRestoreConflict { files }));
+        }
+    }
+    Ok(None)
+}
+
 fn integrate_branch(
     repo: &Repo,
     branch: &str,
     opts: &UpdateOptions,
     autostash: Option<StashRef>,
     rebase: bool,
+    no_ff: bool,
 ) -> Result<UpdateOutcome, Error> {
-    let conflicted = if rebase {
-        rebase_onto(repo, branch, opts.ignore_whitespace)?
+    let before_head = match repo.git(&["rev-parse", "HEAD"]) {
+        Ok(out) => out.trim().to_string(),
+        Err(cause) => return restore_after_failure(repo, autostash, cause),
+    };
+    let mut branch_tip: Option<String> = None;
+    // 合并模式且未强制 --no-ff 时,分支已是 HEAD 的祖先 → 无需整合。
+    if !rebase && !no_ff {
+        let ancestor = match repo.git_checked(&["merge-base", "--is-ancestor", branch, "HEAD"]) {
+            Ok(out) => out,
+            Err(cause) => return restore_after_failure(repo, autostash, cause),
+        };
+        if ancestor.success {
+            if let Some(outcome) = restore_branch_autostash(repo, autostash)? {
+                return Ok(outcome);
+            }
+            return Ok(UpdateOutcome::AlreadyUpToDate);
+        }
+        // 记录目标分支 tip,避免快进到合并提交 tip 时按父提交数误判为 Integrated。
+        branch_tip = repo
+            .git_checked(&["rev-parse", "--verify", branch])
+            .ok()
+            .filter(|o| o.success)
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let integration = if rebase {
+        rebase_onto(repo, branch, opts.ignore_whitespace)
     } else {
-        merge_into(repo, branch, opts.ignore_whitespace)?
+        merge_into(repo, branch, opts.ignore_whitespace, no_ff)
+    };
+    let conflicted = match integration {
+        Ok(conflicted) => conflicted,
+        Err(cause) => return recover_or_strand(repo, autostash, cause),
     };
     if conflicted {
-        auto_resolve_rerere(repo)?;
+        stash::record_integration(repo, autostash.as_ref())?;
         let files = crate::conflict::conflicted_files(repo)?;
         if files.is_empty() {
             return continue_update(repo, autostash, false);
         }
         return Ok(UpdateOutcome::Conflicted { files, autostash });
     }
-    if let Some(stash) = autostash {
-        if let PopResult::Conflict(files) = stash::autostash_pop(repo, &stash)? {
-            return Ok(UpdateOutcome::StashRestoreConflict { files });
-        }
+    // autostash 还原冲突优先返回。
+    if let Some(outcome) = restore_branch_autostash(repo, autostash)? {
+        return Ok(outcome);
     }
-    Ok(UpdateOutcome::Resolved)
+    let after_head = repo.git(&["rev-parse", "HEAD"])?.trim().to_string();
+    if after_head == before_head {
+        return Ok(UpdateOutcome::AlreadyUpToDate);
+    }
+    let count_text = repo.git(&[
+        "rev-list",
+        "--count",
+        &format!("{before_head}..{after_head}"),
+    ])?;
+    let commits: u32 = count_text.trim().parse().unwrap_or(0);
+    if rebase {
+        return Ok(UpdateOutcome::Integrated {
+            commits,
+            strategy: IntegrationStrategy::Rebase,
+        });
+    }
+    if branch_tip.as_deref() == Some(after_head.as_str()) {
+        return Ok(UpdateOutcome::FastForwarded { commits });
+    }
+    let parents = repo.git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
+    // 输出首列为 commit 自身,后续为父提交;父数 >= 2 即合并提交。
+    if parents.split_whitespace().count() > 2 {
+        Ok(UpdateOutcome::Integrated {
+            commits,
+            strategy: IntegrationStrategy::Merge,
+        })
+    } else {
+        Ok(UpdateOutcome::FastForwarded { commits })
+    }
 }
 
-// 整合命令收尾:成功=false,有冲突文件=true,否则视为真失败=Err。
+// 整合命令收尾:成功=false,有冲突文件(或 rerere.autoUpdate 已自动暂存)=true,否则视为真失败=Err。
 fn finish_integration(repo: &Repo, out: crate::git::Output, args: &[&str]) -> Result<bool, Error> {
     if out.success {
         Ok(false)
-    } else if !crate::conflict::conflicted_files(repo)?.is_empty() {
+    } else if !crate::conflict::conflicted_files(repo)?.is_empty()
+        || (in_progress(repo)?.is_some() && git_dir(repo)?.join("MERGE_RR").exists())
+    {
         Ok(true)
     } else {
         Err(Error::Git {
