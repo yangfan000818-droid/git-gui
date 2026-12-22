@@ -214,32 +214,78 @@ impl Default for AppSettings {
     }
 }
 
-impl AppSettings {
-    fn load_file(app: &AppHandle) -> Self {
-        let path = Self::config_path(app);
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(object) = value.as_object_mut() {
-                    if object.remove("ai_api_key").is_some() {
-                        if let Ok(cleaned) = serde_json::to_string_pretty(&value) {
-                            let _ = fs::write(&path, cleaned);
-                        }
-                    }
-                }
+/// settings.json 的磁盘格式：AppSettings + 持久化的 AI Key。
+/// `ai_api_key` 只落盘，不进 AppSettings，避免经 get_settings 回传给前端。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSettings {
+    #[serde(flatten)]
+    settings: AppSettings,
+    /// AI API Key（明文存本机 settings.json，文件权限 600）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_api_key: Option<String>,
+}
+
+impl StoredSettings {
+    /// 解析 settings.json 内容；损坏时回退默认设置、无 Key。
+    fn parse(content: &str) -> (AppSettings, Option<String>) {
+        match serde_json::from_str::<StoredSettings>(content) {
+            Ok(stored) => {
+                let key = stored
+                    .ai_api_key
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty());
+                (stored.settings, key)
             }
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
+            Err(_) => (AppSettings::default(), None),
         }
     }
 
-    fn save(&self, app: &AppHandle) -> Result<(), String> {
+    /// 序列化为磁盘 JSON；`api_key` 为空/纯空白时不写入 `ai_api_key`。
+    fn to_json(settings: &AppSettings, api_key: Option<&str>) -> Result<String, String> {
+        let stored = StoredSettings {
+            settings: settings.clone(),
+            ai_api_key: api_key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty()),
+        };
+        serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())
+    }
+}
+
+/// settings.json 可能含明文 API Key，权限收紧为 600（仅当前用户可读写）。
+#[cfg(unix)]
+fn restrict_settings_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_settings_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+impl AppSettings {
+    /// 读取 settings.json，同时取出持久化的 AI Key。
+    fn load_file_with_key(app: &AppHandle) -> (Self, Option<String>) {
+        let path = Self::config_path(app);
+        match fs::read_to_string(&path) {
+            Ok(content) => StoredSettings::parse(&content),
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    fn load_file(app: &AppHandle) -> Self {
+        Self::load_file_with_key(app).0
+    }
+
+    fn save(&self, app: &AppHandle, api_key: Option<&str>) -> Result<(), String> {
         let path = Self::config_path(app);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let content = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, content).map_err(|e| e.to_string())
+        let content = StoredSettings::to_json(self, api_key)?;
+        fs::write(&path, content).map_err(|e| e.to_string())?;
+        restrict_settings_permissions(&path).map_err(|e| e.to_string())
     }
 
     fn config_path(app: &AppHandle) -> PathBuf {
@@ -282,36 +328,61 @@ fn save_settings(
     if matches!(&key_update, ApiKeyUpdate::Set(value) if value.trim().is_empty()) {
         return Err("新 API Key 不能为空;如需删除请使用清除操作".into());
     }
-    settings.save(&app)?;
-    match key_update {
-        ApiKeyUpdate::Keep => {}
-        ApiKeyUpdate::Set(value) => key.replace(Some(value.trim().to_owned())),
-        ApiKeyUpdate::Delete => key.replace(None),
-    }
+    let next_key = match key_update {
+        ApiKeyUpdate::Keep => key.get(),
+        ApiKeyUpdate::Set(value) => Some(value.trim().to_owned()),
+        ApiKeyUpdate::Delete => None,
+    };
+    // Key 随 settings.json 一并落盘（600 权限），重启后由 setup 恢复到会话。
+    settings.save(&app, next_key.as_deref())?;
+    key.replace(next_key);
     Ok(())
 }
 
 #[cfg(test)]
 mod settings_tests {
-    use super::{AppSettings, SessionApiKey, SettingsResponse};
+    use super::{AppSettings, SessionApiKey, SettingsResponse, StoredSettings};
 
     #[test]
-    fn settings_ignore_legacy_key_and_never_return_session_key() {
-        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
-        json["ai_api_key"] = "legacy-secret".into();
-        let settings = serde_json::from_value::<AppSettings>(json).unwrap();
+    fn stored_settings_roundtrip_keeps_key_on_disk_only() {
+        let settings = AppSettings::default();
+        let json = StoredSettings::to_json(&settings, Some("  local-secret  ")).unwrap();
+        assert!(json.contains("\"ai_api_key\": \"local-secret\""));
+        let (parsed, key) = StoredSettings::parse(&json);
+        assert_eq!(key.as_deref(), Some("local-secret"));
+        assert_eq!(parsed.ai_base_url, settings.ai_base_url);
+        assert_eq!(parsed.ai_model, settings.ai_model);
+    }
+
+    #[test]
+    fn stored_settings_omits_empty_key() {
+        let json = StoredSettings::to_json(&AppSettings::default(), Some("   ")).unwrap();
+        assert!(!json.contains("ai_api_key"));
+        assert!(StoredSettings::parse(&json).1.is_none());
+        let json = StoredSettings::to_json(&AppSettings::default(), None).unwrap();
+        assert!(!json.contains("ai_api_key"));
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_defaults() {
+        let (settings, key) = StoredSettings::parse("{ not json");
+        assert_eq!(settings.ai_model, "gpt-4o-mini");
+        assert!(key.is_none());
+    }
+
+    #[test]
+    fn settings_response_never_returns_key() {
         let key = SessionApiKey::default();
         assert!(!key.is_configured());
         key.replace(Some("session-secret".into()));
         let response = serde_json::to_value(SettingsResponse {
-            settings,
+            settings: AppSettings::default(),
             ai_configured: key.is_configured(),
         })
         .unwrap();
         assert_eq!(response["ai_configured"], true);
         assert!(response.get("ai_api_key").is_none());
         assert!(!response.to_string().contains("secret"));
-        assert!(SessionApiKey::default().get().is_none());
         key.replace(None);
         assert!(!key.is_configured());
     }
@@ -2088,6 +2159,9 @@ pub fn run() {
             if let Ok(dir) = app.path().app_log_dir() {
                 panic_log::install(dir);
             }
+            // 从 settings.json 恢复持久化的 AI Key（上次保存设置时写入）。
+            let (_, api_key) = AppSettings::load_file_with_key(app.handle());
+            app.state::<SessionApiKey>().replace(api_key);
             start_askpass(app.handle());
             Ok(())
         })

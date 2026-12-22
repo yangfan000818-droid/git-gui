@@ -550,7 +550,7 @@
             根据「暂存的改动」自动生成 Conventional Commits
             风格的提交信息草稿;生成后可再编辑。仅支持 OpenAI 兼容协议(智谱 /
             DeepSeek / Kimi / 通义 / OpenAI 等均可填)。Key
-            只在本次运行中有效，退出后需要重新填写。
+            保存在本机设置文件（仅当前用户可读写），重启后仍然有效。
           </p>
 
           <label class="st-check">
@@ -594,21 +594,21 @@
                 bind:value={aiApiKey}
                 oninput={() => (deleteAiKey = false)}
                 placeholder={aiKeyConfigured && !deleteAiKey
-                  ? "本次已填写；留空保持不变"
+                  ? "已保存；留空保持不变"
                   : "sk-..."}
               />
               {#if aiKeyConfigured && !deleteAiKey}
-                <em class="ai-key-status">本次运行已配置</em>
+                <em class="ai-key-status">已保存</em>
                 <button
                   class="st-cancel ai-key-delete"
                   type="button"
                   onclick={() => {
                     aiApiKey = "";
                     deleteAiKey = true;
-                  }}>清除本次 Key</button
+                  }}>清除 Key</button
                 >
               {:else if deleteAiKey}
-                <em class="ai-key-status">保存设置后将清除本次 Key</em>
+                <em class="ai-key-status">保存设置后将清除已保存的 Key</em>
               {/if}
             </span>
           </label>
